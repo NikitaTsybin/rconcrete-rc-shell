@@ -1,0 +1,132 @@
+use rconcrete_rc_shell::*;
+use std::collections::BTreeMap;
+
+fn wall() -> Shell {
+    Shell::wall(
+        200.,
+        Settings {
+            asby: 35.,
+            ..Settings::default()
+        },
+        3.,
+        3.,
+    )
+}
+fn load(n: f64, m: f64) -> Demand {
+    let f = Forces {
+        n: [0., -n, 0.],
+        m: [0., m, 0.],
+    };
+    Demand {
+        id: 7,
+        design: f,
+        design_long: f,
+        normative: f,
+        normative_long: f,
+    }
+}
+
+#[test]
+fn actual_vertical_layers_control_both_signs_and_durations() {
+    let mut s = wall();
+    let d = load(1000., 0.);
+    let v = s.check(&[d], [10., 11., 5., 5.]).unwrap();
+    assert_eq!(v.wall_effects.len(), 4);
+    for e in &v.wall_effects {
+        assert!((e.d_kn_m2 - 3924.83333).abs() < 1e-4);
+        assert!((e.ncr_kn_m - 4304.0614).abs() < 1e-3);
+        assert!((e.eta - 1.30266).abs() < 1e-5);
+        assert!((e.my_kn_m_per_m - if e.reverse { -13.02658 } else { 13.02658 }).abs() < 1e-4);
+    }
+    let x = s.check(&[d], [3., 4., 5., 5.]).unwrap();
+    assert_eq!(v.wall_effects[0].eta, x.wall_effects[0].eta);
+    s.second_order = true;
+    assert!(s.check(&[d], [5.; 4]).unwrap().wall_effects.is_empty());
+    s.second_order = false;
+    s.settings.wall_height = false;
+    assert!(s.check(&[d], [5.; 4]).unwrap().wall_effects.is_empty());
+}
+
+#[test]
+fn unstable_concrete_is_not_a_final_refusal() {
+    let s = Shell::wall(
+        200.,
+        Settings {
+            asby: 35.,
+            maximum_percent: Some(2.),
+            ..Settings::default()
+        },
+        4.8,
+        4.8,
+    );
+    let d = load(1700., 0.);
+    assert!(s.check(&[d], [2.; 4]).unwrap_err().contains("Ncr"));
+    let c = s.design(&[d]).unwrap();
+    let v = s.check(&[d], c.areas).unwrap();
+    assert!(v.passed());
+    assert!(v.wall_effects.iter().all(|e| e.ncr_kn_m > 1700.));
+}
+
+#[test]
+fn nonzero_display_and_crack_correction_match_single_section() {
+    let mut settings = Settings {
+        wall_height: true,
+        acrcl: 0.15,
+        acrcsh: 0.2,
+        ..Default::default()
+    };
+    let g = Group {
+        id: 100,
+        displays: vec![1],
+        h: 220.,
+        settings,
+        wall: Some(Wall {
+            surface: 12,
+            height_m: 3.,
+            effective_m: 2.5,
+        }),
+    };
+    settings.wall_height = false;
+    let input = Input {
+        method: Method::Ndm,
+        groups: vec![
+            Group {
+                id: 2,
+                displays: vec![0],
+                h: 200.,
+                settings,
+                wall: None,
+            },
+            g,
+        ],
+        cases: BTreeMap::from([(
+            5,
+            vec![
+                Forces::default(),
+                Forces {
+                    n: [0., -120., 10.],
+                    m: [2., 60., 1.],
+                },
+            ],
+        )]),
+        combinations: vec![Combination {
+            id: 1,
+            design: vec![(5, 1.)],
+            design_long: vec![(5, 1.)],
+            normative: vec![(5, 1. / 1.1)],
+            normative_long: vec![(5, 1. / 1.1)],
+        }],
+        display_count: 2,
+        nonlinear_offset: None,
+    };
+    let (shell, demands) = input.section(1).unwrap();
+    let out = run(input, Default::default(), Default::default()).unwrap();
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let c = &out.cells[1];
+    assert_eq!(c.areas, shell.design(&demands).unwrap().areas);
+    assert!(c.areas[2] > c.strength_areas.unwrap()[2]);
+    let v = shell.check(&demands, c.areas).unwrap();
+    assert!(v.passed());
+    assert!((v.wall_effects[0].my_kn_m_per_m - 62.08486).abs() < 0.01);
+    assert!((v.cracks.unwrap().crack_long - c.crack_long).abs() < 1e-8);
+}

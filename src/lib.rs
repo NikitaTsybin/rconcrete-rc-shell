@@ -3,12 +3,14 @@
 pub mod ml;
 pub mod ndm;
 mod section;
+mod wall;
 pub use section::*;
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
+pub use wall::WallEffect;
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Method {
     Ml,
@@ -239,37 +241,12 @@ impl Wall {
         {
             return Err("Некорректная высота или расчётная длина стены".into());
         }
-        let thickness = group.h / 1000.;
-        let accidental = (self.height_m / 600.).max(thickness / 30.).max(0.010);
         let moment = full.m[1];
-        let eccentricity = (moment.abs() / n).max(accidental);
-        let magnitude = n * eccentricity;
         let amplified = |direction: f64| {
+            let (m0, d) = self.first_order(group, full, long, direction, tangent);
             if tangent {
-                return Ok(direction * magnitude);
+                return Ok(m0);
             }
-            let cover = if direction > 0. {
-                group.settings.asby
-            } else {
-                group.settings.asty
-            };
-            let arm = (group.h * 0.5 - cover) / 1000.;
-            let long_y = if long.n[1] < 0. {
-                let sign = if long.m[1].abs() <= 1e-9 {
-                    direction
-                } else {
-                    long.m[1].signum()
-                };
-                sign * long.m[1].abs().max(-long.n[1] * accidental)
-            } else {
-                long.m[1]
-            };
-            let long_moment = direction * long_y - long.n[1] * arm;
-            let phi = 1. + (long_moment / (magnitude + n * arm)).clamp(0., 1.);
-            let delta = (eccentricity / thickness).clamp(0.15, 1.5);
-            let eb = CONCRETE[group.settings.concrete].2 * 1000.;
-            // One metre of wall. Concrete-only D gives a conservative first estimate.
-            let d = 0.15 / (phi * (0.3 + delta)) * eb * thickness.powi(3) / 12.;
             let critical = std::f64::consts::PI.powi(2) * d / self.effective_m.powi(2);
             if n >= critical {
                 return Err(format!(
@@ -277,10 +254,10 @@ impl Wall {
                     n, critical
                 ));
             }
-            Ok(direction * magnitude / (1. - n / critical))
+            Ok(m0 / (1. - n / critical))
         };
         let mut adjusted = full;
-        adjusted.m[1] = amplified(if moment < 0. { -1. } else { 1. })?;
+        adjusted.m[1] = amplified(if moment < -1e-9 { -1. } else { 1. })?;
         let reverse = if moment.abs() <= 1e-9 {
             let mut other = adjusted;
             other.m[1] = amplified(-1.)?;
@@ -289,6 +266,49 @@ impl Wall {
             None
         };
         Ok((adjusted, reverse))
+    }
+    // Signed first-order moment (including accidental eccentricity) and
+    // concrete rigidity for a metre of wall. Caller checks compression.
+    fn first_order(
+        self,
+        group: &Group,
+        full: Forces,
+        long: Forces,
+        direction: f64,
+        tangent: bool,
+    ) -> (f64, f64) {
+        let n = -full.n[1];
+        let thickness = group.h / 1000.;
+        let accidental = (self.height_m / 600.).max(thickness / 30.).max(0.010);
+        let moment = full.m[1];
+        let eccentricity = (moment.abs() / n).max(accidental);
+        let magnitude = n * eccentricity;
+
+        if tangent {
+            return (direction * magnitude, 0.);
+        }
+        let cover = if direction > 0. {
+            group.settings.asby
+        } else {
+            group.settings.asty
+        };
+        let arm = (group.h * 0.5 - cover) / 1000.;
+        let long_y = if long.n[1] < 0. {
+            let sign = if long.m[1].abs() <= 1e-9 {
+                direction
+            } else {
+                long.m[1].signum()
+            };
+            sign * long.m[1].abs().max(-long.n[1] * accidental)
+        } else {
+            long.m[1]
+        };
+        let long_moment = direction * long_y - long.n[1] * arm;
+        let phi = 1. + (long_moment / (magnitude + n * arm)).clamp(0., 1.);
+        let delta = (eccentricity / thickness).clamp(0.15, 1.5);
+        let eb = CONCRETE[group.settings.concrete].2 * 1000.;
+        let d = 0.15 / (phi * (0.3 + delta)) * eb * thickness.powi(3) / 12.;
+        (direction * magnitude, d)
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -573,7 +593,9 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
         for group in input
             .groups
             .iter()
-            .filter(|group| group.settings.wall_height)
+            // Linear wall amplification depends on the trial reinforcement.
+            // Second-order input still needs the accidental eccentricity floor.
+            .filter(|group| input.nonlinear_offset.is_some() && group.settings.wall_height)
         {
             let Some(wall) = group.wall else {
                 continue;
@@ -1539,6 +1561,13 @@ impl DesignJob {
                 } else {
                     Some(&self.models)
                 };
+                let iterative = self.input.nonlinear_offset.is_none()
+                    && group.wall.is_some()
+                    && group.settings.wall_height
+                    && self.combined.iter().any(|c| {
+                        let i = group.displays[0];
+                        c.design[i].n[1] < -1e-8 || c.design_long[i].n[1] < -1e-8
+                    });
                 let combined = &self.combined;
                 let cancel = &self.cancel;
                 let progress = self.progress.crack_phase.clone();
@@ -1562,6 +1591,8 @@ impl DesignJob {
                         }
                     } else if stage == 1 && method == Method::Ndm && previous.verified {
                         previous
+                    } else if iterative && previous.diagnostic.is_empty() {
+                        wall::design(models, group, combined, cancel, stage, previous)
                     } else if previous.diagnostic.is_empty() {
                         design_cell(models, group, combined, cancel, stage, previous)
                     } else {

@@ -2,7 +2,7 @@
 use super::*;
 
 /// Four force tensors of one combination in the local shell axes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Demand {
     pub id: u64,
     pub design: Forces,
@@ -50,6 +50,8 @@ pub struct Verification {
     /// An inconclusive serviceability solve is reported separately from a width exceedance.
     pub cracks: Result<CrackReport, String>,
     pub within_area_limits: bool,
+    /// Linear wall amplification per compressed design action, including reverse eccentricities.
+    pub wall_effects: Vec<WallEffect>,
 }
 
 impl Verification {
@@ -171,25 +173,14 @@ impl Shell {
         let input = self.input(demands)?;
         let combined = combinations(&input)?;
         let group = &input.groups[0];
-        let mut actions = Vec::new();
-        for c in &combined {
-            if let Some(error) = c.wall_errors.get(&0) {
-                return Err(format!("Сочетание {} · {error}", c.id));
-            }
-            actions.extend(c.strength(0).map(|(f, rb)| (c.id, f, rb)));
-        }
-        let mut checks = Vec::new();
-        for angle in adaptive_angles(group, &combined) {
-            checks.extend(
-                actions
-                    .iter()
-                    .map(|&(id, f, rb)| (angle, f.angle(angle), id, rb)),
-            );
-        }
+        let (combined, wall_effects) =
+            if self.wall.is_some() && self.settings.wall_height && !self.second_order {
+                wall::fixed(group, &combined, areas)?
+            } else {
+                (combined, Vec::new())
+            };
         let cancel = AtomicBool::new(false);
-        let mut seeds = vec![None; checks.len()];
-        let strength_failure =
-            strength_pass(group, &checks, actions.len(), areas, &mut seeds, &cancel)?;
+        let strength_failure = fixed_strength(group, &combined, areas, &cancel)?;
         let models = Models::for_method(Method::Ndm)?;
         let cracks =
             service_pass(&models, group, &combined, areas, &cancel).map(|(report, _)| report);
@@ -201,8 +192,88 @@ impl Shell {
         Ok(Verification {
             areas,
             strength_failure,
+            wall_effects,
             cracks,
             within_area_limits: areas.iter().all(|v| *v >= min && *v <= max),
         })
+    }
+}
+
+// Shared cold check for a single section with local display index zero.
+pub(super) fn fixed_strength(
+    group: &Group,
+    combined: &[Combined],
+    areas: [f64; 4],
+    cancel: &AtomicBool,
+) -> Result<Option<Direction>, String> {
+    let mut actions = Vec::new();
+    for c in combined {
+        if let Some(error) = c.wall_errors.get(&0) {
+            return Err(format!("Сочетание {} · {error}", c.id));
+        }
+        actions.extend(c.strength(0).map(|(f, rb)| (c.id, f, rb)));
+    }
+    let mut checks = Vec::new();
+    for angle in adaptive_angles(group, combined) {
+        checks.extend(
+            actions
+                .iter()
+                .map(|&(id, f, rb)| (angle, f.angle(angle), id, rb)),
+        );
+    }
+
+    let mut seeds = vec![None; checks.len()];
+    let strength_failure = strength_pass(group, &checks, actions.len(), areas, &mut seeds, cancel)?;
+
+    Ok(strength_failure)
+}
+
+impl Input {
+    /// Extract one physical section before wall amplification.
+    /// The index addresses groups, not individual rendering triangles.
+    pub fn section(&self, index: usize) -> Result<(Shell, Vec<Demand>), String> {
+        let g = self.groups.get(index).ok_or("Нет такой группы КЭ")?;
+        let i = *g.displays.first().ok_or("Нет индекса КЭ")?;
+        if i >= self.display_count {
+            return Err("Индекс КЭ вне диапазона".into());
+        }
+        let pick = |v: &Vec<Forces>| -> Result<Vec<Forces>, String> {
+            if v.len() != self.display_count {
+                return Err("Размеры сетки не совпадают".into());
+            }
+            Ok(vec![v[i]])
+        };
+        let shell = Shell {
+            thickness_mm: g.h,
+            settings: g.settings,
+            wall: g.wall,
+            second_order: self.nonlinear_offset.is_some(),
+        };
+        let mut local = g.clone();
+        local.displays = vec![0];
+        local.settings.wall_height = false;
+        let input = Input {
+            groups: vec![local],
+            method: Method::Ndm,
+            display_count: 1,
+            combinations: self.combinations.clone(),
+            cases: self
+                .cases
+                .iter()
+                .map(|(&k, v)| pick(v).map(|a| (k, a)))
+                .collect::<Result<_, _>>()?,
+            nonlinear_offset: self.nonlinear_offset.as_ref().map(pick).transpose()?,
+        };
+        let demands = combinations(&input)?
+            .into_iter()
+            .map(|c| Demand {
+                id: c.id,
+                design: c.design[0],
+                design_long: c.design_long[0],
+                normative: c.norm[0],
+                normative_long: c.long[0],
+            })
+            .collect();
+        Ok((shell, demands))
     }
 }
