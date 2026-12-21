@@ -40,6 +40,14 @@ fn actual_vertical_layers_control_both_signs_and_durations() {
     }
     let x = s.check(&[d], [3., 4., 5., 5.]).unwrap();
     assert_eq!(v.wall_effects[0].eta, x.wall_effects[0].eta);
+    let strip = s
+        .strip(d, [10., 11., 5., 5.], std::f64::consts::FRAC_PI_2)
+        .unwrap();
+    assert_eq!(strip.areas_cm2, [5., 5.]);
+    assert_eq!(strip.design[0], -1000.);
+    assert!((strip.design[1] - 13.02658).abs() < 1e-4);
+    assert_eq!(strip.design_reverse.unwrap()[1], -strip.design[1]);
+    assert_eq!(strip.normative[1], 0.);
     s.second_order = true;
     assert!(s.check(&[d], [5.; 4]).unwrap().wall_effects.is_empty());
     s.second_order = false;

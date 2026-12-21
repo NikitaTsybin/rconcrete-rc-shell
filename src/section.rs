@@ -167,18 +167,8 @@ impl Shell {
     /// Verify a fixed reinforcement layout by NDM with no ML, sizing or rounding.
     /// Areas must be strictly positive, in cm²/m, ordered bottom X, top X, bottom Y, top Y.
     pub fn check(&self, demands: &[Demand], areas: [f64; 4]) -> Result<Verification, String> {
-        if areas.iter().any(|v| !v.is_finite() || *v <= 0.) {
-            return Err("Укажите четыре положительные площади в см²/м".into());
-        }
-        let input = self.input(demands)?;
-        let combined = combinations(&input)?;
+        let (input, combined, wall_effects) = self.prepared(demands, areas)?;
         let group = &input.groups[0];
-        let (combined, wall_effects) =
-            if self.wall.is_some() && self.settings.wall_height && !self.second_order {
-                wall::fixed(group, &combined, areas)?
-            } else {
-                (combined, Vec::new())
-            };
         let cancel = AtomicBool::new(false);
         let strength_failure = fixed_strength(group, &combined, areas, &cancel)?;
         let models = Models::for_method(Method::Ndm)?;
@@ -275,5 +265,69 @@ impl Input {
             })
             .collect();
         Ok((shell, demands))
+    }
+}
+
+/// A one metre wide equivalent strip. Positive My stretches the bottom.
+/// The two numbers in each action are N (kN) and My (kN m), with Mz = 0.
+#[derive(Debug, serde::Serialize)]
+pub struct Strip {
+    pub areas_cm2: [f64; 2],
+    pub covers_mm: [f64; 2],
+    pub design: [f64; 2],
+    pub design_reverse: Option<[f64; 2]>,
+    pub design_long: [f64; 2],
+    pub design_long_reverse: Option<[f64; 2]>,
+    pub normative: [f64; 2],
+    pub normative_long: [f64; 2],
+    pub wall_effects: Vec<WallEffect>,
+}
+impl Shell {
+    fn prepared(
+        &self,
+        demands: &[Demand],
+        areas: [f64; 4],
+    ) -> Result<(Input, Vec<Combined>, Vec<WallEffect>), String> {
+        if areas.iter().any(|v| !v.is_finite() || *v <= 0.) {
+            return Err("Укажите четыре положительные площади в см²/м".into());
+        }
+        let input = self.input(demands)?;
+        let combined = combinations(&input)?;
+        let group = &input.groups[0];
+        let (combined, wall_effects) =
+            if self.wall.is_some() && self.settings.wall_height && !self.second_order {
+                wall::fixed(group, &combined, areas)?
+            } else {
+                (combined, Vec::new())
+            };
+
+        for c in &combined {
+            if let Some(e) = c.wall_errors.get(&0) {
+                return Err(format!("Сочетание {} · {e}", c.id));
+            }
+        }
+        Ok((input, combined, wall_effects))
+    }
+
+    /// Resolved actions for an independent check. Do not amplify a second time.
+    pub fn strip(&self, d: Demand, areas: [f64; 4], angle_rad: f64) -> Result<Strip, String> {
+        if !angle_rad.is_finite() {
+            return Err("Некорректный угол".into());
+        }
+        let (_, combined, wall_effects) = self.prepared(&[d], areas)?;
+        let c = &combined[0];
+        let reverse = c.reverse.get(&0).copied().unwrap_or_default();
+        let (areas_cm2, covers_mm) = directional(areas, self.settings, angle_rad);
+        Ok(Strip {
+            areas_cm2,
+            covers_mm,
+            design: c.design[0].angle(angle_rad),
+            design_reverse: reverse[0].map(|f| f.angle(angle_rad)),
+            design_long: c.design_long[0].angle(angle_rad),
+            design_long_reverse: reverse[1].map(|f| f.angle(angle_rad)),
+            normative: c.norm[0].angle(angle_rad),
+            normative_long: c.long[0].angle(angle_rad),
+            wall_effects,
+        })
     }
 }

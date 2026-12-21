@@ -176,6 +176,21 @@ impl Section {
             return Err("Минимальная площадь превышает допустимую".into());
         }
         if self.check([min; 4], cancel, cell)? {
+            // Keep directional labels even when the minimum already suffices.
+            let mut peak = -1.;
+            for angle in adaptive_angles(&self.group, &self.combined) {
+                for c in &self.combined {
+                    for (f, _) in c.strength(0) {
+                        let [n, m] = f.angle(angle);
+                        let demand = n.abs() + m.abs() * 6000. / self.group.h;
+                        if demand >= peak {
+                            peak = demand;
+                            cell.governing_strength = c.id;
+                            cell.governing_angle = Some(angle);
+                        }
+                    }
+                }
+            }
             cell.areas = [min; 4];
             return Ok(());
         }
