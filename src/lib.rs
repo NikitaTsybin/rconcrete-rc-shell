@@ -50,6 +50,27 @@ pub const CONCRETE: [(&str, f64, f64, f64, f64); 10] = [
 ];
 pub const STEEL: [(&str, f64, f64, f64); 2] =
     [("A500", 435., 400., 500.), ("A400", 340., 340., 400.)];
+/// Способ учёта случайного эксцентриситета при сжатии вдоль Y.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WallEccentricity {
+    /// Статически неопределимая система. Ограничиваем эксцентриситет снизу.
+    #[default]
+    Minimum,
+    /// Статически определимая система. Увеличиваем модуль эксцентриситета.
+    Add,
+    /// Случайный эксцентриситет уже включён в переданные моменты.
+    Included,
+}
+impl WallEccentricity {
+    fn magnitude(self, moment: f64, n: f64, accidental: f64) -> f64 {
+        match self {
+            Self::Minimum => moment.abs().max(n * accidental),
+            Self::Add => moment.abs() + n * accidental,
+            Self::Included => moment.abs(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -65,6 +86,7 @@ pub struct Settings {
     pub acrcl: f64,
     pub acrcsh: f64,
     pub wall_height: bool,
+    pub wall_eccentricity: WallEccentricity,
     pub wall_height_mm: Option<f64>,
     pub wall_length_factor: f64,
     pub wall_length_from_analysis: bool,
@@ -84,6 +106,7 @@ impl Default for Settings {
             acrcl: 0.3,
             acrcsh: 0.4,
             wall_height: false,
+            wall_eccentricity: WallEccentricity::Minimum,
             wall_height_mm: None,
             wall_length_factor: 1.,
             wall_length_from_analysis: false,
@@ -282,8 +305,9 @@ impl Wall {
         let thickness = group.h / 1000.;
         let accidental = (self.height_m / 600.).max(thickness / 30.).max(0.010);
         let moment = full.m[1];
-        let eccentricity = (moment.abs() / n).max(accidental);
-        let magnitude = n * eccentricity;
+        let policy = group.settings.wall_eccentricity;
+        let magnitude = policy.magnitude(moment, n, accidental);
+        let eccentricity = magnitude / n;
 
         if tangent {
             return (direction * magnitude, 0.);
@@ -300,7 +324,7 @@ impl Wall {
             } else {
                 long.m[1].signum()
             };
-            sign * long.m[1].abs().max(-long.n[1] * accidental)
+            sign * policy.magnitude(long.m[1], -long.n[1], accidental)
         } else {
             long.m[1]
         };
@@ -332,6 +356,14 @@ pub struct Input {
     pub display_count: usize,
     #[serde(default)]
     pub nonlinear_offset: Option<Vec<Forces>>,
+    /// Прогибы уже учтены в усилиях. None сохраняет поведение старых файлов.
+    #[serde(default)]
+    pub second_order: Option<bool>,
+}
+impl Input {
+    pub fn includes_second_order(&self) -> bool {
+        self.second_order.unwrap_or(self.nonlinear_offset.is_some())
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AreaView {
@@ -597,7 +629,7 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
             .iter()
             // Linear wall amplification depends on the trial reinforcement.
             // Second-order input still needs the accidental eccentricity floor.
-            .filter(|group| input.nonlinear_offset.is_some() && group.settings.wall_height)
+            .filter(|group| input.includes_second_order() && group.settings.wall_height)
         {
             let Some(wall) = group.wall else {
                 continue;
@@ -608,7 +640,7 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
                 group.settings.validate(group.h)?;
                 let full = combined.design[i];
                 let long = combined.design_long[i];
-                let tangent = input.nonlinear_offset.is_some();
+                let tangent = input.includes_second_order();
                 Ok::<_, String>((
                     wall.moments(group, full, long, tangent)?,
                     wall.moments(group, long, long, tangent)?,
@@ -1137,6 +1169,7 @@ mod tests {
             combinations: vec![load],
             display_count: 1,
             nonlinear_offset: None,
+            second_order: Some(false),
         };
         let mut job =
             DesignJob::new(input, Arc::default(), Arc::new(AtomicBool::new(false))).unwrap();
@@ -1238,6 +1271,7 @@ mod tests {
             combinations: vec![load],
             display_count: 2,
             nonlinear_offset: None,
+            second_order: Some(false),
         };
         let mut legacy = serde_json::to_value(&input).unwrap();
         legacy.as_object_mut().unwrap().remove("method");
@@ -1304,6 +1338,7 @@ mod tests {
                 combinations: vec![test_combination(1., 1.)],
                 display_count: 3,
                 nonlinear_offset: None,
+                second_order: Some(false),
             }
         }
         let batch = run(input(), Arc::default(), Arc::new(AtomicBool::new(false))).unwrap();
@@ -1428,6 +1463,7 @@ mod tests {
             combinations: vec![load],
             display_count: 2,
             nonlinear_offset: None,
+            second_order: Some(false),
         };
         let result = run(
             input,

@@ -78,7 +78,7 @@ fn prepare(
         }
     }
     let mut group = input.groups.into_iter().next().unwrap();
-    if input.nonlinear_offset.is_some() || !group.settings.wall_height {
+    if shell.second_order || !group.settings.wall_height {
         group.wall = None;
     }
     Ok((group, c))

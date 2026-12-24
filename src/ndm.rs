@@ -80,8 +80,10 @@ impl Section {
             self.rt
         }
     }
+    // При малой ненулевой кривизне момент бетона может уравновешивать
+    // момент несимметричных рядов. Обнуляем его только при точном k = 0.
     pub fn concrete_nm(self, e: f64, k: f64, tension: bool) -> [f64; 2] {
-        if (k * self.h).abs() < 1e-13 {
+        if k == 0. {
             return [1000. * self.h * self.concrete(e, tension), 0.];
         }
         let mut result = [0.; 2];
@@ -103,7 +105,7 @@ impl Section {
     }
     pub(crate) fn extended_nm(self, e: f64, k: f64, rows: &[(f64, f64)]) -> [f64; 2] {
         let tension = true;
-        let mut result = if (k * self.h).abs() < 1e-13 {
+        let mut result = if k == 0. {
             [1000. * self.h * self.concrete(e, tension), 0.]
         } else {
             let mut result = [0.; 2];
@@ -155,7 +157,7 @@ impl Section {
     /// boundary terms cancel because the admissible stress diagram is continuous.
     pub(crate) fn tangent(self, e: f64, k: f64, rows: &[(f64, f64)], tension: bool) -> [f64; 3] {
         let mut out = [0.; 3];
-        if (k * self.h).abs() < 1e-13 {
+        if k == 0. {
             let ec = self.concrete_modulus(e, tension);
             out = [1000. * self.h * ec, 0., 1000. * self.h.powi(3) * ec / 12.];
         } else {
@@ -977,5 +979,31 @@ mod tests {
         let negative = section.crack_ray([0., -50.], [12., 12.]).unwrap();
         assert!((positive.0 - negative.0).abs() < 1e-8);
         assert!((positive.1.k + negative.1.k).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn tiny_curvature_keeps_the_elastic_concrete_moment() {
+    let s = Section {
+        h: 400.,
+        ab: 35.,
+        at: 35.,
+        rb: 33.,
+        eb: 39500.,
+        rt: 2.75,
+        rs: 435.,
+        rsc: 400.,
+    };
+    for (e, tension) in [(-1e-9, false), (1e-9, true)] {
+        for q in [-1.01e-13, -0.99e-13, -1e-15, 0., 1e-15, 0.99e-13, 1.01e-13] {
+            let k = q / s.h;
+            let m = -s.eb * 1000. * s.h.powi(3) * k / 12.;
+            assert!((s.concrete_nm(e, k, tension)[1] - m).abs() < 1e-11);
+            if tension {
+                assert!((s.extended_nm(e, k, &[])[1] - m).abs() < 1e-11);
+            } else {
+                assert!((crate::table::Pieces::get(s).eval(s, e, k, &[]).0[1] - m).abs() < 1e-11);
+            }
+        }
     }
 }

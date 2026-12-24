@@ -132,6 +132,7 @@ fn nonzero_display_and_crack_correction_match_single_section() {
         }],
         display_count: 2,
         nonlinear_offset: None,
+        second_order: Some(false),
     };
     let (shell, demands) = input.section(1).unwrap();
     let out = run(input, Default::default(), Default::default()).unwrap();
@@ -146,4 +147,82 @@ fn nonzero_display_and_crack_correction_match_single_section() {
     let ncr = std::f64::consts::PI.powi(2) * d / 2.5_f64.powi(2);
     assert!((v.wall_effects[0].my_kn_m_per_m - 60. / (1. - 120. / ncr)).abs() < 1e-6);
     assert!((v.cracks.unwrap().crack_long - c.crack_long).abs() < 1e-8);
+}
+
+#[test]
+fn accidental_eccentricity_is_explicit_for_both_moment_signs() {
+    for (mode, m0) in [
+        (WallEccentricity::Minimum, 10.),
+        (WallEccentricity::Add, 16.),
+        (WallEccentricity::Included, 6.),
+    ] {
+        let mut s = wall();
+        s.settings.wall_eccentricity = mode;
+        for sign in [-1., 1.] {
+            let d = load(1000., sign * 6.);
+            for geometric in [false, true] {
+                s.second_order = geometric;
+                let v = s.strip(d, [10.; 4], std::f64::consts::FRAC_PI_2).unwrap();
+                if geometric {
+                    assert!(v.wall_effects.is_empty());
+                    assert!((v.design[1] - sign * m0).abs() < 1e-10);
+                } else {
+                    assert_eq!(v.wall_effects.len(), 2);
+                    for e in v.wall_effects {
+                        assert!((e.m0_kn_m_per_m - sign * m0).abs() < 1e-10);
+                        assert!(e.eta > 1.);
+                        assert!((e.my_kn_m_per_m - sign * m0 * e.eta).abs() < 1e-9);
+                    }
+                }
+                assert!((v.normative[1] - sign * 6.).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn offset_and_geometric_order_are_independent() {
+    let w = wall();
+    let mut input = Input {
+        method: Method::Ndm,
+        groups: vec![Group {
+            id: 1,
+            displays: vec![0],
+            h: w.thickness_mm,
+            settings: w.settings,
+            wall: w.wall,
+        }],
+        cases: BTreeMap::from([(1, vec![load(400., 20.).design])]),
+        combinations: vec![Combination {
+            id: 1,
+            design: vec![(1, 0.5)],
+            design_long: vec![(1, 0.5)],
+            normative: vec![(1, 0.5)],
+            normative_long: vec![(1, 0.5)],
+        }],
+        display_count: 1,
+        nonlinear_offset: None,
+        second_order: None,
+    };
+    for offset in [false, true] {
+        input.nonlinear_offset = offset.then(|| vec![load(100., 6.).design]);
+        for mode in [None, Some(false), Some(true)] {
+            input.second_order = mode;
+            let (s, d) = input.section(0).unwrap();
+            assert_eq!(s.second_order, mode.unwrap_or(offset));
+            assert_eq!(d[0].design.m[1], if offset { 13. } else { 10. });
+            let strip = s
+                .strip(d[0], [10.; 4], std::f64::consts::FRAC_PI_2)
+                .unwrap();
+            assert_eq!(strip.wall_effects.is_empty(), s.second_order);
+            if s.second_order {
+                assert!((strip.design[1] - d[0].design.m[1]).abs() < 1e-9);
+            } else {
+                assert!(strip.design[1] > d[0].design.m[1]);
+            }
+            let r = run(input.clone(), Default::default(), Default::default()).unwrap();
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(r.cells[0].areas, s.design(&d).unwrap().areas);
+        }
+    }
 }

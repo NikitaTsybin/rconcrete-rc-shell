@@ -1,0 +1,28 @@
+name: Проверка библиотеки
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --examples
+      - run: cargo build --release --locked --target wasm32-unknown-unknown
+  references:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r oracle/requirements.txt
+      - run: python oracle/generate.py

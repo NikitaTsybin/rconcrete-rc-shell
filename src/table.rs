@@ -221,7 +221,7 @@ impl Pieces {
         k: f64,
         rows: &[(f64, f64)],
     ) -> ([f64; 2], [f64; 3]) {
-        if (k * sec.h).abs() < 1e-13 {
+        if k == 0. {
             return (
                 sec.row_nm(e, k, rows, false),
                 sec.tangent(e, k, rows, false),

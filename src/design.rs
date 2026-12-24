@@ -115,9 +115,13 @@ impl Plan<'_> {
         }
         Some(proposal)
     }
+    fn needs_angular_confirmation(&self) -> bool {
+        matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
+    }
+
     fn strength(&self) -> Result<RowLayout, String> {
         let rows = self.adaptive_strength()?;
-        if self.method == DesignMethod::Combined {
+        if self.needs_angular_confirmation() {
             return self.guard(rows, None).map(|p| p.0);
         }
         Ok(rows)
@@ -125,9 +129,7 @@ impl Plan<'_> {
 
     fn adaptive_strength(&self) -> Result<RowLayout, String> {
         let mut rows = self.propose_strength()?;
-        if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
-            && self.angular_result(&rows)?.is_some()
-        {
+        if self.needs_angular_confirmation() && self.angular_result(&rows)?.is_some() {
             // Repeat without screening. In this path each accepted ULS trial
             // is validated at principal angles and refined local peaks.
             let mut best = self.shell.initial_strength(
@@ -800,8 +802,11 @@ impl Plan<'_> {
             return Ok((seed, service));
         }
         self.supplement_strength(&seed, service.is_some())
-            .ok_or_else(|| {
-                "Не найдена раскладка после итоговой проверки Вуда K и Капра–Мори".into()
+            .ok_or_else(|| match self.method {
+                DesignMethod::Angular => {
+                    "Не найдена раскладка после итоговой проверки Капра–Мори".into()
+                }
+                _ => "Не найдена раскладка после итоговой проверки Вуда K и Капра–Мори".into(),
             })
     }
 
@@ -879,7 +884,7 @@ impl Plan<'_> {
     fn finish(&self, previous: Option<RowLayout>) -> Result<RowDesign, String> {
         let plan = self;
         let strength = match previous {
-            Some(rows) if plan.method == DesignMethod::Combined => plan.guard(rows, None)?.0,
+            Some(rows) if plan.needs_angular_confirmation() => plan.guard(rows, None)?.0,
             Some(rows) => rows,
             None => plan.strength()?,
         };
@@ -898,25 +903,15 @@ impl Plan<'_> {
         })
         .0?;
         Shell::require_strength_rows(&strength, &rows)?;
-        let (rows, mut verification) = if plan.method == DesignMethod::Combined && rows != strength
-        {
+        let (rows, mut verification) = if plan.needs_angular_confirmation() && rows != strength {
             let (r, report) = self.guard(rows, Some(verification))?;
             Shell::require_strength_rows(&strength, &r)?;
             (r, report.ok_or("Нет отчёта после итоговой проверки")?)
         } else {
             (rows, verification)
         };
-        if plan.method != DesignMethod::Combined && !plan.accepts(&rows)? {
+        if !plan.needs_angular_confirmation() && !plan.accepts(&rows)? {
             return Err("Итоговая проверка прочности не пройдена".into());
-        }
-        if rows != strength && plan.method == DesignMethod::Angular {
-            if let Some(f) = self.angular_result(&rows)? {
-                return Err(format!(
-                    "Не подтверждена прочность · сочетание {} · {:.2}°",
-                    f.combination,
-                    f.angle_rad.to_degrees()
-                ));
-            }
         }
         verification.wall_effects = rows::effects(self.shell, &plan.uls, &rows)?;
         if !verification.passed() {

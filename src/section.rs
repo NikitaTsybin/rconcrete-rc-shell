@@ -145,7 +145,8 @@ impl Shell {
             cases,
             combinations,
             display_count: 1,
-            nonlinear_offset: self.second_order.then(|| vec![Forces::default()]),
+            nonlinear_offset: None,
+            second_order: Some(self.second_order),
         })
     }
 
@@ -181,7 +182,7 @@ impl Input {
             thickness_mm: g.h,
             settings: g.settings,
             wall: g.wall,
-            second_order: self.nonlinear_offset.is_some(),
+            second_order: self.includes_second_order(),
         };
         let mut local = g.clone();
         local.displays = vec![0];
@@ -197,6 +198,7 @@ impl Input {
                 .map(|(&k, v)| pick(v).map(|a| (k, a)))
                 .collect::<Result<_, _>>()?,
             nonlinear_offset: self.nonlinear_offset.as_ref().map(pick).transpose()?,
+            second_order: self.second_order,
         };
         let demands = combinations(&input)?
             .into_iter()

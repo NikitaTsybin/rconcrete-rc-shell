@@ -30,6 +30,7 @@ fn separate_wall_sections_cannot_overwrite_the_same_surface() {
                 }],
                 display_count: 2,
                 nonlinear_offset: None,
+                second_order: Some(false),
             },
             Arc::new(Progress::default()),
             Arc::new(AtomicBool::new(false)),

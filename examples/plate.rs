@@ -25,16 +25,20 @@ fn main() -> Result<(), String> {
         normative_long: forces(18.),
     }];
     let selected = slab.design(&cases)?;
-    println!("As, cm²/m = {:?}", selected.areas);
+    println!("Подбор X−, X+, Y−, Y+, см²/м = {:.2?}", selected.areas);
+    if !slab.check(&cases, selected.areas)?.passed() {
+        return Err("Подобранные площади не прошли повторную проверку".into());
+    }
+    // Отдельно проверяем другую, заданную пользователем раскладку.
     let check = slab.check(&cases, [8.04, 4.52, 5.65, 5.65])?;
     println!(
-        "Pass: {}, ULS failure: {:?}",
+        "Заданная раскладка проходит: {}, отказ по прочности: {:?}",
         check.passed(),
         check.strength_failure
     );
     let cracks = check.cracks?;
     println!(
-        "Short / long crack width, mm: {:.4} / {:.4}",
+        "Непродолжительное и длительное раскрытие, мм: {:.4} / {:.4}",
         cracks.crack_short, cracks.crack_long
     );
     Ok(())

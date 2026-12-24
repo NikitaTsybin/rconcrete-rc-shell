@@ -117,6 +117,7 @@ fn batch_rejects_mixed_actions_and_marks_unavailable_areas() {
         }],
         display_count: 2,
         nonlinear_offset: None,
+        second_order: Some(false),
     };
     assert!(input.section(0).is_err());
     input.groups[0].displays.reverse();

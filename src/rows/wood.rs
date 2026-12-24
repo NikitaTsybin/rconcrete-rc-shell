@@ -550,7 +550,28 @@ impl Shell {
         let q = match method {
             Classic => solve(Some(WoodRule::Classic), false, initial)?,
             Variable => solve(Some(WoodRule::Variable), false, initial)?,
-            Angular => solve(None, true, initial)?,
+            Angular => solve(None, true, initial).or_else(|err| {
+                // Сначала даём обычному поиску повториться без табличного отсева.
+                // Если и он исчерпан, меняем пропорции старта по одной группе.
+                // Иначе рост всех четырёх площадей может обойти допустимую точку.
+                if crate::table::screening() {
+                    return Err(err);
+                }
+                let mut best: Option<Units> = None;
+                for i in 0..4 {
+                    let mut start = initial;
+                    if start[i] >= cap[i] {
+                        continue;
+                    }
+                    start[i] = (start[i] + start[i].div_ceil(4)).min(cap[i]);
+                    if let Ok(q) = solve(None, true, start) {
+                        if best.is_none_or(|b| q.iter().sum::<u32>() < b.iter().sum::<u32>()) {
+                            best = Some(q);
+                        }
+                    }
+                }
+                best.ok_or(err)
+            })?,
             Combined => solve(Some(WoodRule::Variable), true, initial)?,
         };
         Ok(make(q))
