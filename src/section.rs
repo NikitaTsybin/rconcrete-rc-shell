@@ -32,7 +32,7 @@ pub struct Direction {
 pub struct CrackReport {
     pub crack_short: f64,
     pub crack_long: f64,
-    /// Largest load / cracking load ratio.
+    /// Largest resolved load / cracking load ratio. Zero if no crack forms.
     pub crack_ratio: f64,
     /// Maximum of short and long widths divided by the respective limits.
     pub utilization: f64,
@@ -195,6 +195,7 @@ impl Input {
     /// The index addresses groups, not individual rendering triangles.
     pub fn section(&self, index: usize) -> Result<(Shell, Vec<Demand>), String> {
         let g = self.groups.get(index).ok_or("Нет такой группы КЭ")?;
+        g.validate_aliases(self)?;
         let i = *g.displays.first().ok_or("Нет индекса КЭ")?;
         if i >= self.display_count {
             return Err("Индекс КЭ вне диапазона".into());

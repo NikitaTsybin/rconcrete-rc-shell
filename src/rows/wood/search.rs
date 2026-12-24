@@ -99,7 +99,7 @@ impl Strip {
                 map.push((j, if i == k { w } else { 0. }));
             }
         }
-        debug_assert!(bars.len() <= 8 && limits.len() == 4);
+        debug_assert!(bars.len() <= crate::table::ROWS && limits.len() == 4);
         Self {
             sec: s.section(g, false),
             bars,
@@ -276,6 +276,11 @@ fn attempt(
     let mut trial = make(seed);
     let mut seen = vec![seed];
     for iter in 0..9 {
+        // A diagonal can project every active row. Keep the feasible
+        // candidate if it no longer fits the fixed-size derivative table.
+        if trial.iter().map(Vec::len).sum::<usize>() > crate::table::ROWS {
+            break;
+        }
         // Freeze My only within this linearization, then recompute wall
         // stiffness and all moments for every proposed layout before acceptance.
         let adjusted;

@@ -461,7 +461,8 @@ impl Shell {
                     };
                     units(area.min(max[i]))
                 });
-                let mut rows = allocate(limits, q);
+                let mut rows =
+                    allocate_capped(limits, q, self.settings.maximum_area(self.thickness_mm));
                 apply_background(&mut rows, background);
                 if totals(&rows) == v.areas {
                     break;

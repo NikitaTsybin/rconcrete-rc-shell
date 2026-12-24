@@ -481,7 +481,7 @@ impl Shell {
             return Err("Проверьте ограничения рядов".into());
         }
         let make = |q| {
-            let mut rows = allocate(&bounded, q);
+            let mut rows = allocate_capped(&bounded, q, max);
             apply_background(&mut rows, bg);
             rows
         };
@@ -509,10 +509,16 @@ impl Shell {
                     Vec::new()
                 },
             };
+            let grid: Vec<f64> = if angles && !crate::table::screening() {
+                (0..180).map(|a| (a as f64).to_radians()).collect()
+            } else {
+                Vec::new()
+            };
             optimize([lower; 4], cap, start, |q, full| {
                 let rows = make(q);
                 if g.wall.is_none() {
-                    return checks.test(&rows, full);
+                    return checks.test(&rows, full)
+                        && (!full || grid.is_empty() || strength(&g, &c, &rows, &grid).is_none());
                 }
                 let Ok((cases, _)) = actions(&g, &c, &rows) else {
                     return false;
@@ -529,7 +535,8 @@ impl Shell {
                     active: std::mem::take(&mut checks.active),
                     maxima: std::mem::take(&mut checks.maxima),
                 };
-                let ok = current.test(&rows, full);
+                let ok = current.test(&rows, full)
+                    && (!full || grid.is_empty() || strength(&g, &cases, &rows, &grid).is_none());
                 checks.active = current.active;
                 checks.maxima = current.maxima;
                 ok
@@ -585,7 +592,7 @@ impl Shell {
             return Err("Проверьте ограничения рядов".into());
         }
         let make = |q| {
-            let mut rows = allocate(&bounded, q);
+            let mut rows = allocate_capped(&bounded, q, max);
             apply_background(&mut rows, bg);
             rows
         };

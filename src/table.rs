@@ -16,7 +16,7 @@ pub(crate) fn during_search<T>(f: impl FnOnce() -> T) -> T {
 use crate::ndm::Section;
 use std::{cell::RefCell, rc::Rc};
 
-const ROWS: usize = 8;
+pub(crate) const ROWS: usize = 8;
 const STEPS: usize = 128;
 #[derive(Clone, Copy, PartialEq)]
 struct Key([f64; 8 + ROWS]);

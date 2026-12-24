@@ -204,6 +204,20 @@ pub struct Forces {
     pub m: [f64; 3],
 }
 impl Forces {
+    // Both principal directions of each non-isotropic tensor. Even a very
+    // short cracked interval can be invisible on an integer angle grid.
+    fn principal_angles(self) -> impl Iterator<Item = f64> {
+        [self.n, self.m]
+            .into_iter()
+            .filter(|[x, y, xy]| x != y || *xy != 0.)
+            .flat_map(|[x, y, xy]| {
+                let a = 0.5 * (2. * xy).atan2(x - y);
+                [
+                    a.rem_euclid(std::f64::consts::PI),
+                    a + std::f64::consts::FRAC_PI_2,
+                ]
+            })
+    }
     pub fn angle(self, angle: f64) -> [f64; 2] {
         let (c, s) = (angle.cos(), angle.sin());
         [
@@ -215,6 +229,7 @@ impl Forces {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Group {
     pub id: u64,
+    /// Rendering aliases of one physical section. All must carry identical actions.
     pub displays: Vec<usize>,
     pub h: f64,
     pub settings: Settings,
@@ -397,6 +412,7 @@ impl Output {
         match view {
             AreaView::Total => cell.areas[field - 26],
             AreaView::Strength => strength[field - 26],
+            AreaView::CrackIncrement if !cell.service_verified => f64::NAN,
             AreaView::CrackIncrement => (cell.areas[field - 26] - strength[field - 26]).max(0.),
         }
     }
@@ -405,7 +421,7 @@ impl Output {
             return f64::NAN;
         };
         match field {
-            26..=29 if cell.verified => cell.areas[field - 26],
+            26..=29 if cell.verified && cell.service_verified => cell.areas[field - 26],
             30 if cell.service_verified => cell.crack_short,
             31 if cell.service_verified => cell.crack_long,
             32 if cell.service_verified => cell.crack_ratio,
@@ -528,6 +544,28 @@ impl Combined {
         .filter_map(|(value, rb)| value.map(|forces| (forces, rb)))
     }
 }
+impl Group {
+    fn validate_aliases(&self, input: &Input) -> Result<(), String> {
+        if self.displays.len() < 2 {
+            return Ok(());
+        }
+        for values in input.cases.values().chain(input.nonlinear_offset.iter()) {
+            let base = values
+                .get(self.displays[0])
+                .ok_or("Индекс сечения вне диапазона")?;
+            if self.displays[1..]
+                .iter()
+                .any(|&i| values.get(i).is_none_or(|v| v.n != base.n || v.m != base.m))
+            {
+                return Err(format!(
+                    "Для одного сечения {} заданы разные усилия. Разделите группу.",
+                    self.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
     if input.combinations.is_empty() {
         return Err("Добавьте хотя бы одно сочетание".into());
@@ -537,6 +575,7 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
     }
     let mut assigned = vec![false; input.display_count];
     for group in &input.groups {
+        group.validate_aliases(input)?;
         if group.displays.is_empty() {
             return Err(format!("Не задан индекс сечения {}", group.id));
         }

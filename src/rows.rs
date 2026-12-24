@@ -301,6 +301,21 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
     if states.is_empty() {
         return None;
     }
+    for &(id, f, factor) in &states {
+        for angle in f.principal_angles() {
+            let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+            let mut q = strip.section(g, false);
+            q.rb *= factor;
+            if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
+                .is_none()
+            {
+                return Some(Direction {
+                    combination: id,
+                    angle_rad: angle,
+                });
+            }
+        }
+    }
     for &angle in angles {
         let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
         let sec = strip.section(g, false);
@@ -397,18 +412,31 @@ fn service_scan(
 impl Shell {
     /// Fixed, individually positioned rows. Row covers replace the four default covers.
     pub fn check_rows(&self, demands: &[Demand], rows: &RowLayout) -> Result<Verification, String> {
-        self.check_rows_with_law(demands, rows, CrackLaw::FullTension)
+        self.verify_rows(demands, rows, CrackLaw::FullTension, true)
     }
-    /// Experimental coefficient selection. Default check_rows uses FullTension.
+    /// Intermediate trials use adaptive scans. Never use these as final acceptance.
     pub(crate) fn check_rows_with_law(
         &self,
         demands: &[Demand],
         rows: &RowLayout,
         law: CrackLaw,
     ) -> Result<Verification, String> {
+        self.verify_rows(demands, rows, law, false)
+    }
+    fn verify_rows(
+        &self,
+        demands: &[Demand],
+        rows: &RowLayout,
+        law: CrackLaw,
+        confirm: bool,
+    ) -> Result<Verification, String> {
         let (g, raw) = prepare(self, rows, demands)?;
         let (cases, wall_effects) = actions(&g, &raw, rows)?;
-        let angles = adaptive_angles(&g, &cases);
+        let angles = if confirm {
+            (0..180).map(|a| (a as f64).to_radians()).collect()
+        } else {
+            adaptive_angles(&g, &cases)
+        };
         let areas = totals(rows);
         let min = g.settings.minimum_percent * g.h / 10.;
         let max = g
@@ -419,7 +447,11 @@ impl Shell {
             areas,
             within_area_limits: areas.iter().all(|a| *a >= min - 1e-10 && *a <= max + 1e-10),
             strength_failure: strength(&g, &cases, rows, &angles),
-            cracks: angular::envelope(&g, &cases, rows, &angles, false, law),
+            cracks: if confirm {
+                angular::confirm_widths(&g, &cases, rows, law)
+            } else {
+                angular::envelope(&g, &cases, rows, &angles, false, law)
+            },
             wall_effects,
         })
     }
@@ -430,7 +462,11 @@ type Units = [u32; 4];
 fn units(area: f64) -> u32 {
     (area * 100. + 1e-8).floor() as u32
 }
-pub(crate) fn allocate(limits: &RowLayout, amounts: Units) -> RowLayout {
+#[cfg(test)]
+fn allocate(limits: &RowLayout, amounts: Units) -> RowLayout {
+    allocate_capped(limits, amounts, f64::INFINITY)
+}
+pub(crate) fn allocate_capped(limits: &RowLayout, amounts: Units, max: f64) -> RowLayout {
     std::array::from_fn(|i| {
         let mut rem = amounts[i] as f64 / 100.;
         let mut rows = Vec::new();
@@ -438,7 +474,11 @@ pub(crate) fn allocate(limits: &RowLayout, amounts: Units) -> RowLayout {
             if rem <= 1e-10 {
                 break;
             }
-            let area = if rem < r.area_cm2 && r.area_cm2 - rem < 0.01 - 1e-10 {
+            let gap = r.area_cm2 - rem;
+            let area = if gap > 0.
+                && gap < 0.01 - 1e-10
+                && amounts[i] as f64 / 100. + gap <= max + 1e-10
+            {
                 r.area_cm2
             } else {
                 rem.min(r.area_cm2)
@@ -478,7 +518,11 @@ struct Search<'a> {
 }
 impl Search<'_> {
     fn layout(&self, areas: Units) -> RowLayout {
-        let mut rows = allocate(self.limits, areas);
+        let mut rows = allocate_capped(
+            self.limits,
+            areas,
+            self.group.settings.maximum_area(self.group.h),
+        );
         apply_background(&mut rows, self.background);
         rows
     }

@@ -1,6 +1,6 @@
 //! Per-action peaks ranked by strain.
 impl Shell {
-    /// Exhaustive integer-angle strength check, including both wall eccentricities.
+    /// Integer angles and principal directions, including both wall eccentricities.
     pub fn integer_strength_failure(
         &self,
         demands: &[Demand],

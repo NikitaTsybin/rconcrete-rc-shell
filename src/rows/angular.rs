@@ -104,6 +104,7 @@ fn compute_case(
     case: &Combined,
     rows: &RowLayout,
     law: CrackLaw,
+    confirm: bool,
 ) -> Result<CrackReport, Failure> {
     let mut scan = Scan {
         g,
@@ -113,8 +114,33 @@ fn compute_case(
         best: CrackReport::default(),
         memo: HashMap::new(),
     };
-    scan.refined_widths()?;
+    scan.refined_widths(confirm)?;
+    if confirm {
+        for a in [case.norm[0], case.long[0]]
+            .into_iter()
+            .flat_map(Forces::principal_angles)
+        {
+            scan.at(a)?;
+        }
+    }
     Ok(scan.best)
+}
+
+// Keep the full grid out of the optimizer's trial cache. A pair of
+// uncracked samples can straddle a narrow cracked interval.
+pub(super) fn confirm_widths(
+    g: &Group,
+    cases: &[Combined],
+    rows: &RowLayout,
+    law: CrackLaw,
+) -> Result<CrackReport, String> {
+    let mut best = CrackReport::default();
+    for c in cases {
+        let report = compute_case(g, c, rows, law, true)
+            .map_err(|(a, msg)| format!("{} · {} · {:.4}°", msg, c.id, a.to_degrees()))?;
+        study::update_max(&mut best, report);
+    }
+    Ok(best)
 }
 // An explicit per-element scope. Settings and material are fixed by the
 // caller. Include the actual loads after wall action updates and row geometry.
@@ -178,7 +204,7 @@ pub(super) fn scan_case(
     }) {
         return r;
     }
-    let r = compute_case(g, c, rows, law);
+    let r = compute_case(g, c, rows, law, false);
     MEMO.with(|m| {
         if let Some(t) = m.borrow_mut().as_mut() {
             if t.cases.len() >= 16000 {
@@ -274,8 +300,14 @@ fn width_peaks<E>(mut eval: impl FnMut(usize) -> Result<Point, E>) -> Result<Vec
 }
 
 impl Scan<'_> {
-    fn refined_widths(&mut self) -> Result<(), Failure> {
-        let points = width_peaks(|j| self.at((j as f64).to_radians()))?;
+    fn refined_widths(&mut self, confirm: bool) -> Result<(), Failure> {
+        let points = if confirm {
+            (0..180)
+                .map(|j| self.at((j as f64).to_radians()))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            width_peaks(|j| self.at((j as f64).to_radians()))?
+        };
         let n = points.len();
         let top = [
             self.best.crack_long / self.g.settings.acrcl,

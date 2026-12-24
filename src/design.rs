@@ -1,5 +1,5 @@
 //! Production orchestration for one metre of shell. Each solve owns its cache.
-use crate::rows::{allocate, apply_background, totals, with_crack_cache, RowStudy};
+use crate::rows::{allocate_capped, apply_background, totals, with_crack_cache, RowStudy};
 use crate::*;
 
 const LOCAL: &[f64] = &[5., 4., 2., 1., 0.5, 0.2, 0.1];
@@ -37,7 +37,11 @@ impl Plan<'_> {
             }
             (a[i] * 100. + 1e-8).floor() as u32
         });
-        let mut rows = allocate(self.limits, amounts);
+        let mut rows = allocate_capped(
+            self.limits,
+            amounts,
+            self.shell.settings.maximum_area(self.shell.thickness_mm),
+        );
         apply_background(&mut rows, self.background);
         Some(rows)
     }
@@ -92,6 +96,26 @@ impl Plan<'_> {
         Some(proposal)
     }
     fn strength(&self) -> Result<RowLayout, String> {
+        let rows = self.propose_strength()?;
+        if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
+            && self
+                .shell
+                .integer_strength_failure(&self.uls, &rows)?
+                .is_some()
+        {
+            // Repeat without screening. In this path each accepted ULS trial
+            // must also pass the full angle grid, including the missed peak.
+            return self.shell.initial_strength(
+                &self.uls,
+                self.limits,
+                self.background,
+                self.method,
+            );
+        }
+        Ok(rows)
+    }
+
+    fn propose_strength(&self) -> Result<RowLayout, String> {
         let solve = || {
             self.shell
                 .initial_strength(&self.uls, self.limits, self.background, self.method)
@@ -150,14 +174,15 @@ impl Plan<'_> {
         }
         Ok(rows)
     }
-    fn service(&self, base: &RowLayout) -> Result<RowLayout, String> {
+    fn service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
         let check = |rows: &RowLayout| {
             self.shell
                 .check_rows(&self.sls, rows)
-                .is_ok_and(|v| v.passed())
+                .ok()
+                .filter(Verification::passed)
         };
-        if check(base) {
-            return Ok(base.clone());
+        if let Some(report) = check(base) {
+            return Ok((base.clone(), report));
         }
         let a = totals(base);
         let study = RowStudy {
@@ -175,8 +200,9 @@ impl Plan<'_> {
             });
         let current = match candidate {
             Ok(rows) if Self::above(base, &rows) => {
-                if check(&rows) && self.accepts(&rows).unwrap_or(false) {
-                    return Ok(rows);
+                if let Some(report) = check(&rows).filter(|_| self.accepts(&rows).unwrap_or(false))
+                {
+                    return Ok((rows, report));
                 }
                 totals(&rows)
             }
@@ -194,8 +220,10 @@ impl Plan<'_> {
                 hi = (lo + hi) * 0.5;
                 continue;
             };
-            if Self::above(base, &rows) && check(&rows) && self.accepts(&rows).unwrap_or(false) {
-                best = Some((hi, rows));
+            if let Some(report) = check(&rows)
+                .filter(|_| Self::above(base, &rows) && self.accepts(&rows).unwrap_or(false))
+            {
+                best = Some((hi, (rows, report)));
             } else {
                 lo = hi;
             }
@@ -239,7 +267,11 @@ impl Shell {
         background: [Option<Background>; 4],
         method: DesignMethod,
     ) -> Result<Plan<'a>, String> {
-        self.input(d)?;
+        let mut model = *self;
+        let s = &mut model.settings;
+        [s.asbx, s.astx, s.asby, s.asty] =
+            std::array::from_fn(|i| limits[i].first().map_or(0., |r| r.cover_mm));
+        model.input(d)?;
         if d.iter().any(|v| {
             [v.design, v.design_long, v.normative, v.normative_long]
                 .iter()
@@ -296,12 +328,21 @@ impl Plan<'_> {
             Some(rows) => rows,
             None => plan.strength()?,
         };
-        let rows = with_crack_cache(|| plan.service(&strength)).0?;
+        let (rows, mut verification) = with_crack_cache(|| plan.service(&strength)).0?;
         Shell::require_strength_rows(&strength, &rows)?;
         if !plan.accepts(&rows)? {
             return Err("Итоговая проверка прочности не пройдена".into());
         }
-        let mut verification = self.shell.check_rows(&plan.sls, &rows)?;
+        if rows != strength && matches!(plan.method, DesignMethod::Angular | DesignMethod::Combined)
+        {
+            if let Some(f) = self.shell.integer_strength_failure(&plan.uls, &rows)? {
+                return Err(format!(
+                    "Не подтверждена прочность · сочетание {} · {:.0}°",
+                    f.combination,
+                    f.angle_rad.to_degrees()
+                ));
+            }
+        }
         verification.wall_effects = rows::effects(self.shell, &plan.uls, &rows)?;
         if !verification.passed() {
             return Err("Итоговая проверка трещин и площадей не пройдена".into());
