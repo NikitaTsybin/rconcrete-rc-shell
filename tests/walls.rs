@@ -32,11 +32,17 @@ fn actual_vertical_layers_control_both_signs_and_durations() {
     let d = load(1000., 0.);
     let v = s.check(&[d], [10., 11., 5., 5.]).unwrap();
     assert_eq!(v.wall_effects.len(), 4);
+    // Both vertical rows have a lever arm of 65 mm. Replace the concrete
+    // at those levels before adding the steel contribution to D.
+    let iy = 0.001 * 0.065_f64.powi(2);
+    let d_ref = 30_000_000. / 6. * (0.2_f64.powi(3) / 12. - iy) + 140_000_000. * iy;
+    let n_ref = std::f64::consts::PI.powi(2) * d_ref / 9.;
+    let eta = 1. / (1. - 1000. / n_ref);
     for e in &v.wall_effects {
-        assert!((e.d_kn_m2 - 3924.83333).abs() < 1e-4);
-        assert!((e.ncr_kn_m - 4304.0614).abs() < 1e-3);
-        assert!((e.eta - 1.30266).abs() < 1e-5);
-        assert!((e.my_kn_m_per_m - if e.reverse { -13.02658 } else { 13.02658 }).abs() < 1e-4);
+        assert!((e.d_kn_m2 - d_ref).abs() < 1e-4);
+        assert!((e.ncr_kn_m - n_ref).abs() < 1e-3);
+        assert!((e.eta - eta).abs() < 1e-5);
+        assert!((e.my_kn_m_per_m - if e.reverse { -10. * eta } else { 10. * eta }).abs() < 1e-4);
     }
     let x = s.check(&[d], [3., 4., 5., 5.]).unwrap();
     assert_eq!(v.wall_effects[0].eta, x.wall_effects[0].eta);
@@ -45,7 +51,7 @@ fn actual_vertical_layers_control_both_signs_and_durations() {
         .unwrap();
     assert_eq!(strip.areas_cm2, [5., 5.]);
     assert_eq!(strip.design[0], -1000.);
-    assert!((strip.design[1] - 13.02658).abs() < 1e-4);
+    assert!((strip.design[1] - 10. * eta).abs() < 1e-4);
     assert_eq!(strip.design_reverse.unwrap()[1], -strip.design[1]);
     assert_eq!(strip.normative[1], 0.);
     s.second_order = true;
@@ -135,6 +141,9 @@ fn nonzero_display_and_crack_correction_match_single_section() {
     assert!(c.areas[2] > c.strength_areas.unwrap()[2]);
     let v = shell.check(&demands, c.areas).unwrap();
     assert!(v.passed());
-    assert!((v.wall_effects[0].my_kn_m_per_m - 62.08486).abs() < 0.01);
+    let iy = 1e-4 * (c.areas[2] * 0.065_f64.powi(2) + c.areas[3] * 0.075_f64.powi(2));
+    let d = 30_000_000. * 0.15 / (2. * 1.8) * (0.22_f64.powi(3) / 12. - iy) + 140_000_000. * iy;
+    let ncr = std::f64::consts::PI.powi(2) * d / 2.5_f64.powi(2);
+    assert!((v.wall_effects[0].my_kn_m_per_m - 60. / (1. - 120. / ncr)).abs() < 1e-6);
     assert!((v.cracks.unwrap().crack_long - c.crack_long).abs() < 1e-8);
 }

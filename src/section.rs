@@ -94,7 +94,7 @@ impl Shell {
         }
     }
 
-    fn input(&self, demands: &[Demand]) -> Result<Input, String> {
+    pub(super) fn input(&self, demands: &[Demand]) -> Result<Input, String> {
         self.settings.validate_source()?;
         self.settings.validate(self.thickness_mm)?;
         if demands.is_empty() {
@@ -151,41 +151,13 @@ impl Shell {
 
     /// Size for strength, then correct for cracking and recheck strength.
     pub fn design(&self, demands: &[Demand]) -> Result<Cell, String> {
-        let output = run(self.input(demands)?, Arc::default(), Arc::default())?;
-        let cell = output
-            .cells
-            .into_iter()
-            .next()
-            .ok_or("Нет результата подбора")?;
-        if cell.verified && cell.service_verified {
-            Ok(cell)
-        } else {
-            Err(cell.diagnostic)
-        }
+        self.design_with_method(demands, DesignMethod::default())
     }
 
     /// Verify a fixed reinforcement layout by NDM with no ML, sizing or rounding.
     /// Areas must be strictly positive, in cm²/m, ordered bottom X, top X, bottom Y, top Y.
     pub fn check(&self, demands: &[Demand], areas: [f64; 4]) -> Result<Verification, String> {
-        let (input, combined, wall_effects) = self.prepared(demands, areas)?;
-        let group = &input.groups[0];
-        let cancel = AtomicBool::new(false);
-        let strength_failure = fixed_strength(group, &combined, areas, &cancel)?;
-        let models = Models::for_method(Method::Ndm)?;
-        let cracks =
-            service_pass(&models, group, &combined, areas, &cancel).map(|(report, _)| report);
-        let min = self.settings.minimum_percent * self.thickness_mm / 10.;
-        let max = self
-            .settings
-            .maximum_percent
-            .map_or(f64::INFINITY, |p| p * self.thickness_mm / 10.);
-        Ok(Verification {
-            areas,
-            strength_failure,
-            wall_effects,
-            cracks,
-            within_area_limits: areas.iter().all(|v| *v >= min && *v <= max),
-        })
+        self.check_rows(demands, &self.single_rows(areas))
     }
 }
 
@@ -329,5 +301,19 @@ impl Shell {
             normative_long: c.long[0].angle(angle_rad),
             wall_effects,
         })
+    }
+}
+
+impl Shell {
+    /// First-stage sizing for an outer-row proposal. This excludes the crack check.
+    pub fn strength_proposal(&self, demands: &[Demand]) -> Result<Cell, String> {
+        let mut job = DesignJob::new(self.input(demands)?, Arc::default(), Arc::default())?;
+        job.step()?;
+        let cell = job.finish().cells.into_iter().next().unwrap();
+        if cell.verified {
+            Ok(cell)
+        } else {
+            Err(cell.diagnostic)
+        }
     }
 }

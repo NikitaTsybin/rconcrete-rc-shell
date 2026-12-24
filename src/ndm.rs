@@ -101,6 +101,41 @@ impl Section {
         }
         result
     }
+    pub(crate) fn extended_nm(self, e: f64, k: f64, rows: &[(f64, f64)]) -> [f64; 2] {
+        let tension = true;
+        let mut result = if (k * self.h).abs() < 1e-13 {
+            [1000. * self.h * self.concrete(e, tension), 0.]
+        } else {
+            let mut result = [0.; 2];
+            for [left, right, a, b] in self.segments(tension) {
+                let za = (left - e) / k;
+                let right = if right == 0.00015 {
+                    f64::INFINITY
+                } else {
+                    right
+                };
+                let zb = (right - e) / k;
+                let z1 = (-self.h * 0.5).max(za.min(zb));
+                let z2 = (self.h * 0.5).min(za.max(zb));
+                if z2 <= z1 + 1e-12 {
+                    continue;
+                }
+                let s1 = a * (e + k * z1) + b;
+                let s2 = a * (e + k * z2) + b;
+                let dz = z2 - z1;
+                result[0] += 1000. * dz * (s1 + s2) * 0.5;
+                result[1] -= 1000. * dz * ((2. * z1 + z2) * s1 + (z1 + 2. * z2) * s2) / 6.;
+            }
+            result
+        };
+        for &(area, z) in rows {
+            let strain = e + k * z;
+            let force = 100. * area * (self.steel(strain) - self.concrete(strain, true));
+            result[0] += force;
+            result[1] -= force * z;
+        }
+        result
+    }
     fn concrete_modulus(self, e: f64, tension: bool) -> f64 {
         if e > 0. && !tension {
             return 0.;
@@ -109,9 +144,16 @@ impl Section {
             .find(|[lo, hi, _, _]| e >= *lo && e <= *hi)
             .map_or(0., |v| v[2])
     }
+    // Area in cm²/m, signed distance from mid-depth in mm.
+    fn pair(self, a: [f64; 2]) -> [(f64, f64); 2] {
+        [
+            (a[0], self.ab - self.h * 0.5),
+            (a[1], self.h * 0.5 - self.at),
+        ]
+    }
     /// Exact tangent integrals [dN/de, dN/dk, -dM/dk]. Moving segment
     /// boundary terms cancel because the admissible stress diagram is continuous.
-    fn tangent(self, e: f64, k: f64, areas: [f64; 2], tension: bool) -> [f64; 3] {
+    pub(crate) fn tangent(self, e: f64, k: f64, rows: &[(f64, f64)], tension: bool) -> [f64; 3] {
         let mut out = [0.; 3];
         if (k * self.h).abs() < 1e-13 {
             let ec = self.concrete_modulus(e, tension);
@@ -134,10 +176,7 @@ impl Section {
                 out[2] += weight * (z1 * z1 + z1 * z2 + z2 * z2) / 3.;
             }
         }
-        for (area, z) in areas
-            .into_iter()
-            .zip([-self.h * 0.5 + self.ab, self.h * 0.5 - self.at])
-        {
+        for &(area, z) in rows {
             let strain = e + k * z;
             let es = if strain > -self.rsc / 200000. && strain < self.rs / 200000. {
                 200000.
@@ -152,11 +191,11 @@ impl Section {
         out
     }
     pub fn nm(self, e: f64, k: f64, areas: [f64; 2], tension: bool) -> [f64; 2] {
+        self.row_nm(e, k, &self.pair(areas), tension)
+    }
+    pub(crate) fn row_nm(self, e: f64, k: f64, rows: &[(f64, f64)], tension: bool) -> [f64; 2] {
         let mut nm = self.concrete_nm(e, k, tension);
-        for (area, z) in areas
-            .into_iter()
-            .zip([-self.h * 0.5 + self.ab, self.h * 0.5 - self.at])
-        {
+        for &(area, z) in rows {
             let strain = e + k * z;
             let force = 100. * area * (self.steel(strain) - self.concrete(strain, tension));
             nm[0] += force;
@@ -202,8 +241,22 @@ impl Section {
         tension: bool,
         seed: Option<State>,
     ) -> Option<State> {
+        self.row_equilibrium(load, &self.pair(areas), tension, seed)
+    }
+    pub(crate) fn row_equilibrium(
+        self,
+        load: [f64; 2],
+        rows: &[(f64, f64)],
+        tension: bool,
+        seed: Option<State>,
+    ) -> Option<State> {
         count(|s| s.equilibrium_calls += 1);
-        if load.iter().any(|x| !x.is_finite()) || areas.iter().any(|x| !x.is_finite() || *x < 0.) {
+        let area: f64 = rows.iter().map(|r| r.0).sum();
+        if load.iter().any(|x| !x.is_finite())
+            || rows
+                .iter()
+                .any(|&(a, z)| !a.is_finite() || a < 0. || !z.is_finite())
+        {
             return None;
         }
         let target = [load[0] * 1000., load[1] * 1e6];
@@ -220,23 +273,35 @@ impl Section {
             .max(target[1].abs() / half)
             .max(self.h * self.rb);
         let residual = |e: f64, k: f64| {
-            let q = self.nm(e, k, areas, tension);
+            let q = self.row_nm(e, k, rows, tension);
             [
                 (q[0] - target[0]) / scale,
                 (q[1] - target[1]) / (scale * half),
             ]
         };
         let norm = |f: [f64; 2]| f[0].hypot(f[1]);
+        let pieces = (!tension).then(|| crate::table::Pieces::get(self));
+        let evaluate = |e, k| {
+            if let Some(table) = &pieces {
+                let (q, t) = table.eval(self, e, k, rows);
+                let f = [
+                    (q[0] - target[0]) / scale,
+                    (q[1] - target[1]) / (scale * half),
+                ];
+                (f, norm(f), Some(t))
+            } else {
+                let f = residual(e, k);
+                (f, norm(f), None)
+            }
+        };
         let [kl, kr] = if tension {
             [-0.00365 / self.h, 0.00365 / self.h]
         } else {
             self.curvature_limits()
         };
         let elastic_k = -target[1]
-            / (self.eb * 1000. * self.h.powi(3) / 12.
-                + 200000. * 100. * (areas[0] + areas[1]) * half * half);
-        let elastic_e =
-            target[0] / (self.eb * 1000. * self.h + 200000. * 100. * (areas[0] + areas[1]));
+            / (self.eb * 1000. * self.h.powi(3) / 12. + 200000. * 100. * area * half * half);
+        let elastic_e = target[0] / (self.eb * 1000. * self.h + 200000. * 100. * area);
         let seeds = seed
             .map(|s| (s.e, s.k))
             .into_iter()
@@ -255,9 +320,9 @@ impl Section {
                 continue;
             }
             e = e.clamp(lo, hi);
+            let mut cached = None;
             for _ in 0..50 {
-                let f = residual(e, k);
-                let error = norm(f);
+                let (f, error, precomputed) = cached.take().unwrap_or_else(|| evaluate(e, k));
                 if error < 1e-10 {
                     return Some(State {
                         e,
@@ -265,7 +330,7 @@ impl Section {
                         residual: error,
                     });
                 }
-                let [i0, i1, i2] = self.tangent(e, k, areas, tension);
+                let [i0, i1, i2] = precomputed.unwrap_or_else(|| self.tangent(e, k, rows, tension));
                 let a = i0 / scale;
                 let b = i1 / (scale * half);
                 let c = -b;
@@ -276,24 +341,22 @@ impl Section {
                 }
                 let step_e = (-d * f[0] + b * f[1]) / det;
                 let step_t = (c * f[0] - a * f[1]) / det;
-                let mut alpha = 1.;
                 let mut accepted = false;
-                for _ in 0..23 {
+                for alpha in [1.0, 0.5, 0.25] {
                     let en = e + alpha * step_e;
                     let kn = k + alpha * step_t / half;
                     let [lo, hi] = self.bounds(kn, tension);
-                    if kn >= kl
-                        && kn <= kr
-                        && en >= lo - 1e-12
-                        && en <= hi + 1e-12
-                        && norm(residual(en, kn)) < error * (1. - 1e-4 * alpha)
-                    {
+                    if kn >= kl && kn <= kr && en >= lo - 1e-12 && en <= hi + 1e-12 {
+                        let (new_f, new_error, new_tangent) = evaluate(en, kn);
+                        if !(new_error < error * (1. - 1e-4 * alpha)) {
+                            continue;
+                        }
+                        cached = Some((new_f, new_error, new_tangent));
                         e = en;
                         k = kn;
                         accepted = true;
                         break;
                     }
-                    alpha *= 0.5;
                 }
                 if !accepted {
                     break;
@@ -309,14 +372,14 @@ impl Section {
             if left > right {
                 return None;
             }
-            let mut fl = self.nm(left, k, areas, tension)[0] - target[0];
-            let fr = self.nm(right, k, areas, tension)[0] - target[0];
+            let mut fl = self.row_nm(left, k, rows, tension)[0] - target[0];
+            let fr = self.row_nm(right, k, rows, tension)[0] - target[0];
             if fl * fr > 0. {
                 return None;
             }
             for _ in 0..60 {
                 let middle = (left + right) * 0.5;
-                let fm = self.nm(middle, k, areas, tension)[0] - target[0];
+                let fm = self.row_nm(middle, k, rows, tension)[0] - target[0];
                 if fl * fm <= 0. {
                     right = middle;
                 } else {
@@ -325,7 +388,7 @@ impl Section {
                 }
             }
             let e = (left + right) * 0.5;
-            Some((e, self.nm(e, k, areas, tension)[1] - target[1]))
+            Some((e, self.row_nm(e, k, rows, tension)[1] - target[1]))
         };
         let mut previous: Option<(f64, f64)> = None;
         for i in 0..=128 {
@@ -375,22 +438,35 @@ impl Section {
         self.crack_ray_impl(load, areas, true)
     }
     fn crack_ray_impl(self, load: [f64; 2], areas: [f64; 2], fast: bool) -> Option<(f64, State)> {
+        self.row_crack_ray(load, &self.pair(areas), fast, None)
+    }
+    pub(crate) fn row_crack_ray(
+        self,
+        load: [f64; 2],
+        rows: &[(f64, f64)],
+        fast: bool,
+        mut grid: Option<&mut Vec<Option<[f64; 3]>>>,
+    ) -> Option<(f64, State)> {
         let n = load[0] * 1000.;
         let m = load[1] * 1e6 / self.h;
         let den = n * n + m * m;
         if den < 1e-14 {
             return None;
         }
-        let evaluate = |k: f64| {
+        let boundary = |k: f64| {
             let e = self.beta_crack(k);
             let [lo, hi] = self.bounds(k, true);
             if e < lo - 1e-11 || e > hi + 1e-11 {
                 return None;
             }
-            let q = self.nm(e, k, areas, true);
+            let q = self.row_nm(e, k, rows, true);
             let moment = q[1] / self.h;
-            Some((q[0] * m - moment * n, (q[0] * n + moment * m) / den, e))
+            Some([q[0], moment, e])
         };
+        let project = |[axial, moment, e]: [f64; 3]| {
+            (axial * m - moment * n, (axial * n + moment * m) / den, e)
+        };
+        let evaluate = |k| boundary(k).map(project);
         let limit = (0.0035 + 0.00015) / self.h;
         // In (numerically) pure bending, N along the crack boundary is monotone
         // once the compressed edge appears. Bracket it directly; retain the
@@ -440,9 +516,82 @@ impl Section {
         } else {
             (0, 256)
         };
+        // Grid boundary states depend on the strip, not on the action.
+        // Keep the exact scan and solve every crossing on the original ray.
+        let curvature = |i: usize| -limit + 2. * limit * i as f64 / 256.;
+        if let Some(v) = grid.as_mut() {
+            if v.is_empty() {
+                if rows.len() <= 8 {
+                    // Same projected positions, differing areas. All stress coefficients
+                    // are stored before multiplying by areas in the original order.
+                    type Node = (f64, [f64; 2], [f64; 8]);
+                    type Key = [u64; 17];
+                    thread_local! {static TAB:std::cell::RefCell<Vec<(Key,Vec<Option<Node>>)>>=const{std::cell::RefCell::new(Vec::new())};}
+                    let mut key = [0; 17];
+                    for (i, x) in [
+                        self.h,
+                        self.ab,
+                        self.at,
+                        self.rb,
+                        self.eb,
+                        self.rt,
+                        self.rs,
+                        self.rsc,
+                        rows.len() as f64,
+                    ]
+                    .into_iter()
+                    .chain(rows.iter().map(|x| x.1))
+                    .enumerate()
+                    {
+                        key[i] = x.to_bits()
+                    }
+                    TAB.with_borrow_mut(|cache| {
+                        let idx = cache.iter().position(|c| c.0 == key).unwrap_or_else(|| {
+                            if cache.len() >= 32 {
+                                cache.clear()
+                            }
+                            let nodes = (0..=256)
+                                .map(|i| {
+                                    let k = curvature(i);
+                                    let e = self.beta_crack(k);
+                                    let [lo, hi] = self.bounds(k, true);
+                                    if e < lo - 1e-11 || e > hi + 1e-11 {
+                                        return None;
+                                    }
+                                    let mut coeff = [0.; 8];
+                                    for (j, &(_, z)) in rows.iter().enumerate() {
+                                        let eps = e + k * z;
+                                        coeff[j] = self.steel(eps) - self.concrete(eps, true);
+                                    }
+                                    Some((e, self.concrete_nm(e, k, true), coeff))
+                                })
+                                .collect();
+                            cache.push((key, nodes));
+                            cache.len() - 1
+                        });
+                        v.extend(cache[idx].1.iter().map(|node| {
+                            node.as_ref().map(|(e, nm, coef)| {
+                                let mut a = *nm;
+                                for (&(area, z), &sigma) in rows.iter().zip(coef) {
+                                    let fi = 100. * area * sigma;
+                                    a[0] += fi;
+                                    a[1] -= fi * z;
+                                }
+                                [a[0], a[1] / self.h, *e]
+                            })
+                        }));
+                    });
+                } else {
+                    v.extend((0..=256).map(|i| boundary(curvature(i))));
+                }
+            }
+        }
         for i in first..=last {
-            let k = -limit + 2. * limit * i as f64 / 256.;
-            let current = evaluate(k);
+            let k = curvature(i);
+            let current = match &grid {
+                Some(v) => v[i].map(project),
+                None => evaluate(k),
+            };
             if let Some((f, lambda, e)) = current {
                 if f.abs() < 1e-9 * (1. + den)
                     && lambda > 1e-12
@@ -454,21 +603,52 @@ impl Section {
                     if f * fp < 0. {
                         let (mut left, mut right, mut fl) = (kp, k, fp);
                         let mut valid = true;
-                        for _ in 0..45 {
-                            let mid = (left + right) * 0.5;
-                            if let Some((fm, _, _)) = evaluate(mid) {
-                                if fl * fm <= 0. {
-                                    right = mid;
-                                } else {
-                                    left = mid;
-                                    fl = fm;
+                        let mut solved = None;
+                        {
+                            let mut fr = f;
+                            let mut last: f64 = f64::INFINITY;
+                            for _ in 0..10 {
+                                let test = left + (right - left) * (fl / (fl - fr));
+                                if !(test >= left && test <= right) {
+                                    break;
                                 }
-                            } else {
-                                valid = false;
-                                break;
+                                let Some((fm, lm, _)) = evaluate(test) else {
+                                    break;
+                                };
+                                if fm == 0.
+                                    || ((test - last).abs() <= 2e-15 * limit
+                                        && fm.abs() <= 1e-14 * (1. + lm.abs() * den))
+                                {
+                                    solved = Some(test);
+                                    break;
+                                }
+                                last = test;
+                                if fl * fm <= 0. {
+                                    right = test;
+                                    fr = fm
+                                } else {
+                                    left = test;
+                                    fl = fm
+                                }
                             }
                         }
-                        let kr = (left + right) * 0.5;
+                        if solved.is_none() {
+                            for _ in 0..45 {
+                                let mid = (left + right) * 0.5;
+                                if let Some((fm, _, _)) = evaluate(mid) {
+                                    if fl * fm <= 0. {
+                                        right = mid;
+                                    } else {
+                                        left = mid;
+                                        fl = fm;
+                                    }
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let kr = solved.unwrap_or((left + right) * 0.5);
                         if valid {
                             if let Some((fr, lambda, e)) = evaluate(kr) {
                                 if lambda > 1e-12
@@ -553,7 +733,7 @@ mod tests {
             (-0.001, -0.00002, false),
             (-0.0001, 0., false),
         ] {
-            let [i0, i1, i2] = section.tangent(e, k, areas, tension);
+            let [i0, i1, i2] = section.tangent(e, k, &section.pair(areas), tension);
             let de = 1e-8;
             let dk = 1e-10;
             let ep = section.nm(e + de, k, areas, tension);

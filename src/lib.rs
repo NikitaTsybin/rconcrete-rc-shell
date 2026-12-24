@@ -1,9 +1,14 @@
 //! Reinforcement of concrete plates and walls. See [`Shell`] for the single-section API.
 //! The batch API [`run`] and [`DesignJob`] use the same mechanical model.
+mod design;
 pub mod ml;
 pub mod ndm;
+mod table;
+pub use rows::{DesignMethod, WoodLimit, WoodRule};
+mod rows;
 mod section;
 mod wall;
+pub use rows::{Background, BarRow, RowDesign, RowLayout};
 pub use section::*;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -500,6 +505,7 @@ impl Models {
         })
     }
 }
+#[derive(Clone)]
 struct Combined {
     id: u64,
     design: Vec<Forces>,
@@ -932,42 +938,124 @@ impl CrackCache {
         })
     }
 }
+// The axial resultant alone does not classify an eccentrically loaded
+// cracked strip. Use the final strain plane for this service action.
+fn full_tension(state: ndm::State, h: f64) -> bool {
+    state.e > 0.5 * h * state.k.abs()
+}
+
+// Negative mirror of the first tensile breakpoint, not a fraction of Rb.
+fn ramp_phi3(min_strain: f64, rt: f64, eb: f64) -> f64 {
+    let span = 0.6 * rt / eb;
+    1.0 + 0.2 * (1.0 + min_strain / span).clamp(0., 1.)
+}
+fn service_phi3(state: ndm::State, sec: ndm::Section) -> Option<f64> {
+    let half = 0.5 * sec.h * state.k.abs();
+    if state.e + half <= 0. {
+        return None;
+    }
+    Some(ramp_phi3(state.e - half, sec.rt, sec.eb))
+}
+#[test]
+fn ramp_uses_tensile_breakpoint_for_both_bending_signs() {
+    for (_, _, eb, _, rt) in CONCRETE {
+        let d = 0.6 * rt / eb;
+        for (x, y) in [(-2., 1.), (-1., 1.), (-0.5, 1.1), (0., 1.2), (1., 1.2)] {
+            assert!((ramp_phi3(x * d, rt, eb) - y).abs() < 1e-12);
+        }
+    }
+    let sec = Settings {
+        concrete: 5,
+        ..Default::default()
+    }
+    .section(300., 48., 48., true);
+    for k in [-0.000001, 0.000001] {
+        let state = ndm::State {
+            e: 0.00015 - 0.0000175,
+            k,
+            residual: 0.,
+        };
+        assert!((service_phi3(state, sec).unwrap() - 1.1).abs() < 1e-12);
+        let half = 0.5 * sec.h * k.abs();
+        for e in [-half - 1e-9, -half] {
+            assert_eq!(service_phi3(ndm::State { e, ..state }, sec), None);
+        }
+        assert_eq!(
+            service_phi3(ndm::State { e: half, ..state }, sec),
+            Some(1.2)
+        );
+    }
+    for e in [-0.000001, 0.] {
+        assert_eq!(
+            service_phi3(
+                ndm::State {
+                    e,
+                    k: 0.,
+                    residual: 0.
+                },
+                sec
+            ),
+            None
+        );
+    }
+}
 fn widths_from_stress(
     settings: Settings,
     h: f64,
     areas: [f64; 2],
     cover: [f64; 2],
-    load: [f64; 2],
+    phi3: f64,
     precrack: ndm::State,
     sigma_crc: [f64; 2],
     sigma: [f64; 2],
 ) -> [f64; 2] {
-    let mut width = [0.; 2];
-    for layer in 0..2 {
-        if sigma[layer] <= 0. {
-            continue;
-        }
-        let neutral = if precrack.k.abs() > 1e-14 {
-            -precrack.e / precrack.k
-        } else {
-            0.
-        };
-        let xt = if precrack.k.abs() < 1e-14 {
-            h
-        } else if layer == 0 {
-            neutral + h * 0.5
-        } else {
-            h * 0.5 - neutral
-        };
-        let tension_height = xt.max(2. * cover[layer]).min(0.5 * h).max(0.);
-        let diameter = settings.diameter_mm;
-        let spacing = (0.5 * 1000. * tension_height / (100. * areas[layer]) * diameter)
-            .clamp((10. * diameter).max(100.), (40. * diameter).min(400.));
-        let psi = (1. - 0.8 * sigma_crc[layer].max(0.) / sigma[layer]).clamp(0.2, 1.);
-        let phi3 = if load[0] > 0. { 1.2 } else { 1. };
-        width[layer] = 0.5 * phi3 * psi * sigma[layer] / 200000. * spacing;
+    std::array::from_fn(|i| {
+        row_width(
+            settings.diameter_mm,
+            h,
+            i,
+            areas[i],
+            cover[i],
+            phi3,
+            precrack,
+            sigma_crc[i],
+            sigma[i],
+        )
+    })
+}
+
+fn row_width(
+    diameter: f64,
+    h: f64,
+    layer: usize,
+    area: f64,
+    cover: f64,
+    phi3: f64,
+    precrack: ndm::State,
+    sigma_crc: f64,
+    sigma: f64,
+) -> f64 {
+    if sigma <= 0. {
+        return 0.;
     }
-    width
+    let neutral = if precrack.k.abs() > 1e-14 {
+        -precrack.e / precrack.k
+    } else {
+        0.
+    };
+    let xt = if precrack.k.abs() < 1e-14 {
+        h
+    } else if layer == 0 {
+        neutral + h * 0.5
+    } else {
+        h * 0.5 - neutral
+    };
+    let tension_height = xt.max(2. * cover).min(0.5 * h).max(0.);
+
+    let spacing = (0.5 * 1000. * tension_height / (100. * area) * diameter)
+        .clamp((10. * diameter).max(100.), (40. * diameter).min(400.));
+    let psi = (1. - 0.8 * sigma_crc.max(0.) / sigma).clamp(0.2, 1.);
+    0.5 * phi3 * psi * sigma / 200000. * spacing
 }
 fn ml_crack_width(
     settings: Settings,
@@ -978,7 +1066,8 @@ fn ml_crack_width(
     p: CrackPrediction,
 ) -> Option<([f64; 2], f64)> {
     // Predictions close to formation, failure or a width limit are checked by NDM.
-    if p.confidence < 0.9 || p.ultimate < 1.2 {
+    // For tensile resultants use actual NDM strains to select phi3.
+    if load[0] > 0. || p.confidence < 0.9 || p.ultimate < 1.2 {
         return None;
     }
     if p.first > 1.2 {
@@ -1000,7 +1089,7 @@ fn ml_crack_width(
         true,
         Some(p.strain(h, cover, true)),
     )?;
-    let w = widths_from_stress(settings, h, areas, cover, load, precrack, p.crc, p.full);
+    let w = widths_from_stress(settings, h, areas, cover, 1., precrack, p.crc, p.full);
     let margin = 0.8 * settings.acrcsh.min(settings.acrcl) / 1.4;
     w.iter()
         .all(|v| v.is_finite() && *v < margin)
@@ -1081,10 +1170,13 @@ fn crack_widths(
     let full = section
         .equilibrium(load, areas, false, seed)
         .ok_or("НДМ: не найдено равновесие при нормативной нагрузке")?;
+    let Some(phi3) = service_phi3(full, section) else {
+        return Ok(([0.; 2], 1. / lambda));
+    };
     let sigma_crc = section.stresses(at_crack);
     let sigma = section.stresses(full);
     Ok((
-        widths_from_stress(settings, h, areas, cover, load, precrack, sigma_crc, sigma),
+        widths_from_stress(settings, h, areas, cover, phi3, precrack, sigma_crc, sigma),
         1. / lambda,
     ))
 }
@@ -1568,6 +1660,7 @@ impl DesignJob {
                         let i = group.displays[0];
                         c.design[i].n[1] < -1e-8 || c.design_long[i].n[1] < -1e-8
                     });
+                let input = &self.input;
                 let combined = &self.combined;
                 let cancel = &self.cancel;
                 let progress = self.progress.crack_phase.clone();
@@ -1591,6 +1684,18 @@ impl DesignJob {
                         }
                     } else if stage == 1 && method == Method::Ndm && previous.verified {
                         previous
+                    } else if method == Method::Ndm && previous.diagnostic.is_empty() {
+                        match input
+                            .section(index)
+                            .and_then(|(shell, d)| shell.stage_cell(&d, previous.clone(), stage))
+                        {
+                            Ok(cell) => cell,
+                            Err(diagnostic) => Cell {
+                                diagnostic,
+                                service_verified: false,
+                                ..previous
+                            },
+                        }
                     } else if iterative && previous.diagnostic.is_empty() {
                         wall::design(models, group, combined, cancel, stage, previous)
                     } else if previous.diagnostic.is_empty() {
@@ -2523,3 +2628,5 @@ mod tests {
 
 #[cfg(test)]
 mod large_batch_bench;
+
+mod strain;
