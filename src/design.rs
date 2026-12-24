@@ -13,12 +13,15 @@ fn nonzero(f: Forces) -> bool {
 }
 
 struct Plan<'a> {
+    symmetric: bool,
     shell: &'a Shell,
     limits: &'a RowLayout,
     background: [Option<Background>; 4],
     method: DesignMethod,
     uls: Vec<Demand>,
     sls: Vec<Demand>,
+    tracker: std::cell::RefCell<rows::Tracker>,
+    wood: std::cell::RefCell<Vec<(RowLayout, bool)>>,
 }
 impl Plan<'_> {
     fn make(&self, a: [f64; 4]) -> Option<RowLayout> {
@@ -52,19 +55,42 @@ impl Plan<'_> {
             DesignMethod::Variable | DesignMethod::Combined => Some(WoodRule::Variable),
             DesignMethod::Angular => None,
         };
+
         if let Some(rule) = rule {
-            if self
-                .shell
-                .wood_limit(&self.uls, rows, rule)?
-                .is_some_and(|x| !x.passed())
-            {
+            let known = self
+                .wood
+                .borrow()
+                .iter()
+                .find(|(r, _)| r == rows)
+                .map(|x| x.1);
+            let pass = match known {
+                Some(b) => b,
+                None => {
+                    let b = !self
+                        .shell
+                        .wood_limit(&self.uls, rows, rule)?
+                        .is_some_and(|x| !x.passed());
+                    self.wood.borrow_mut().push((rows.clone(), b));
+                    b
+                }
+            };
+            if !pass {
                 return Ok(false);
             }
         }
         if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined) {
-            return self.shell.angular_check(&self.uls, rows);
+            return Ok(self
+                .tracker
+                .borrow_mut()
+                .check(self.shell, &self.uls, rows, false)?
+                .is_none());
         }
         Ok(true)
+    }
+    fn angular_result(&self, rows: &RowLayout) -> Result<Option<Direction>, String> {
+        self.tracker
+            .borrow_mut()
+            .check(self.shell, &self.uls, rows, true)
     }
     fn improve(
         &self,
@@ -84,13 +110,7 @@ impl Plan<'_> {
         {
             return None;
         }
-        if restart
-            && self
-                .shell
-                .integer_strength_failure(&self.uls, &proposal)
-                .ok()?
-                .is_some()
-        {
+        if restart && self.angular_result(&proposal).ok()?.is_some() {
             return None;
         }
         Some(proposal)
@@ -98,13 +118,10 @@ impl Plan<'_> {
     fn strength(&self) -> Result<RowLayout, String> {
         let mut rows = self.propose_strength()?;
         if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
-            && self
-                .shell
-                .refined_strength_failure(&self.uls, &rows)?
-                .is_some()
+            && self.angular_result(&rows)?.is_some()
         {
             // Repeat without screening. In this path each accepted ULS trial
-            // must also pass the full angle grid, including the missed peak.
+            // is validated at principal angles and refined local peaks.
             let mut best = self.shell.initial_strength(
                 &self.uls,
                 self.limits,
@@ -117,15 +134,52 @@ impl Plan<'_> {
         if self.method == DesignMethod::Combined && self.background.iter().any(Option::is_some) {
             self.finish_rounding(&mut rows);
         }
+        if let Some(q) = self
+            .equal_candidates(&rows)
+            .into_iter()
+            .find(|q| self.confirmed(q))
+        {
+            return Ok(q);
+        }
         Ok(rows)
     }
 
+    // Если исходные данные полностью совпадают, у осей нет физического
+    // приоритета. Равные площади являются только кандидатами для проверки.
+    fn equal_candidates(&self, rows: &RowLayout) -> Vec<RowLayout> {
+        if !self.symmetric || rows[..2] == rows[2..] {
+            return Vec::new();
+        }
+        let a = totals(rows);
+        let options = |i: usize| {
+            let (x, y) = (a[i], a[i + 2]);
+            if x == y {
+                return vec![x];
+            }
+            let mid = 50. * (x + y);
+            let mut v = vec![
+                (mid + 1e-8).floor() / 100.,
+                (mid - 1e-8).ceil() / 100.,
+                x.max(y),
+            ];
+            v.retain(|&s| s >= x.min(y) - 1e-10 && s <= x.max(y) + 1e-10);
+            v.dedup();
+            v
+        };
+        let mut candidates = Vec::new();
+        for x in options(0) {
+            for y in options(1) {
+                if let Some(q) = self.make([x, y, x, y]) {
+                    candidates.push(q);
+                }
+            }
+        }
+        candidates.sort_by(|x, y| sum(x).total_cmp(&sum(y)));
+        candidates
+    }
+
     fn confirmed(&self, rows: &RowLayout) -> bool {
-        self.accepts(rows).unwrap_or(false)
-            && matches!(
-                self.shell.refined_strength_failure(&self.uls, rows),
-                Ok(None)
-            )
+        self.accepts(rows).unwrap_or(false) && matches!(self.angular_result(rows), Ok(None))
     }
 
     // The true area of a background mesh lies between hundredths. A transfer
@@ -333,7 +387,7 @@ impl Plan<'_> {
                 && Self::above(base, &p)
                 && self.accepts(&p).unwrap_or(false)
                 && (!matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
-                    || matches!(self.shell.refined_strength_failure(&self.uls, &p), Ok(None)))
+                    || matches!(self.angular_result(&p), Ok(None)))
             {
                 return Ok((p, report));
             }
@@ -374,12 +428,17 @@ impl Plan<'_> {
             }
             _ => a,
         };
-        // Recover a verified upper bound when the active directional fit stalls.
+        // Сначала сохраняем быстрый пропорциональный поиск там, где он работает.
+        let mut bounded = false;
         let (mut lo, mut hi) = (0., 0.002);
         let mut best = None;
         for _ in 0..28 {
             let next = current.map(|v| v + (hi * 100. * v).ceil() / 100.);
             let Some(rows) = self.make(next) else {
+                bounded = true;
+                if best.is_none() && (0..4).any(|i| rows::units(current[i]) >= self.group_cap(i)) {
+                    break;
+                }
                 if hi - lo < 0.0001 {
                     break;
                 }
@@ -405,16 +464,241 @@ impl Plan<'_> {
                 }
             }
         }
-        best.map(|(_, r)| r).ok_or_else(|| {
-            "Не удалось подтвердить прочность и раскрытие трещин в заданных пределах".into()
-        })
+        if let Some((_, result)) = best {
+            return Ok(result);
+        }
+        if bounded {
+            if let Some(result) = self.bounded_topup(base) {
+                return Ok(result);
+            }
+        }
+        Err("Не удалось подтвердить прочность и раскрытие трещин в заданных пределах".into())
+    }
+
+    fn group_cap(&self, i: usize) -> u32 {
+        let limit = self.limits[i].iter().map(|b| b.area_cm2).sum::<f64>();
+        rows::units(limit.min(self.shell.settings.maximum_area(self.shell.thickness_mm)))
+    }
+
+    // Возвращаемся к подтверждённым физическим рядам по прочности.
+    // При смене диаметра рост площади может увеличить раскрытие. Проверяем
+    // также варианты, где часть свободных групп остаётся на фоне.
+    fn bounded_topup(&self, base: &RowLayout) -> Option<(RowLayout, Verification)> {
+        let floor = totals(base).map(rows::units);
+        let cap: [u32; 4] = std::array::from_fn(|i| self.group_cap(i));
+        // Максимум по углам может сменить направление раньше, чем будет
+        // достигнут предел площади. Поэтому нужен и внутренний уровень.
+        // До трёх значений на свободную группу, одно на исчерпанную.
+        let mut seeds = vec![floor];
+        for i in 0..4 {
+            if cap[i] <= floor[i] {
+                continue;
+            }
+            let len = seeds.len();
+            let mid = floor[i] + (cap[i] - floor[i]) / 2;
+            for value in [mid, cap[i]] {
+                if value == floor[i] {
+                    continue;
+                }
+                for j in 0..len {
+                    let mut q = seeds[j];
+                    q[i] = value;
+                    seeds.push(q);
+                }
+            }
+        }
+        let check = |q: [u32; 4]| {
+            let rows = self.make(q.map(|v| v as f64 / 100.))?;
+            if !Self::above(base, &rows) {
+                return None;
+            }
+            let report = self.shell.check_rows(&self.sls, &rows).ok()?;
+            if !report.passed() || !self.accepts(&rows).ok()? {
+                return None;
+            }
+            if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
+                && self.angular_result(&rows).ok()?.is_some()
+            {
+                return None;
+            }
+            Some((rows, report))
+        };
+        // Сначала проверяем наиболее экономичные варианты. Исходная
+        // раскладка уже проверена в начале greedy_service.
+        seeds.sort_by_key(|q| q.iter().map(|&v| u64::from(v)).sum::<u64>());
+        let (start, mut best) = seeds
+            .into_iter()
+            .skip(1)
+            .find_map(|q| check(q).map(|v| (q, v)))?;
+        // При конкурирующих пиках результат зависит от порядка уточнения.
+        let mut order = [0, 1, 2, 3];
+        order.sort_by_key(|&i| std::cmp::Reverse(start[i] - floor[i]));
+        let count = order.iter().take_while(|&&i| start[i] > floor[i]).count();
+        for pass in 0..count.min(2) {
+            if pass == 1 {
+                order[..count].reverse();
+            }
+            let mut q = start;
+            // Снимаем лишний добор по одной группе с шагом 0,01 см²/м.
+            // Сохраняем только проверенную точку, не предполагаем допустимость
+            // всей области между ней и предыдущим решением.
+            for &i in &order[..count] {
+                let mut probe = q;
+                probe[i] = floor[i];
+                if let Some(hit) = check(probe) {
+                    q = probe;
+                    if sum(&hit.0) < sum(&best.0) {
+                        best = hit;
+                    }
+                    continue;
+                }
+                let mut lo = floor[i];
+                while q[i] - lo > 1 {
+                    probe[i] = lo + (q[i] - lo) / 2;
+                    if let Some(hit) = check(probe) {
+                        q = probe;
+                        if sum(&hit.0) < sum(&best.0) {
+                            best = hit;
+                        }
+                    } else {
+                        lo = probe[i];
+                    }
+                }
+            }
+        }
+        Some(best)
     }
     fn above(base: &RowLayout, rows: &RowLayout) -> bool {
         Shell::require_strength_rows(base, rows).is_ok()
     }
 }
 
+// Отражение относительно биссектрисы X,Y. Касательные компоненты не меняют знак.
+fn exchange_loads(d: &mut Demand) {
+    for f in [
+        &mut d.design,
+        &mut d.design_long,
+        &mut d.normative,
+        &mut d.normative_long,
+    ] {
+        f.n.swap(0, 1);
+        f.m.swap(0, 1);
+    }
+}
+
+fn exchange_direction(dir: &mut Option<Direction>) {
+    if let Some(v) = dir {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        v.angle_rad = (FRAC_PI_2 - v.angle_rad).rem_euclid(PI);
+    }
+}
+
+// Дискретный поиск может найти несколько равноценных распределений. Фиксируем
+// порядок по физическим данным до построения огибающих, включая этап прочности.
+fn axis_order(
+    limits: &RowLayout,
+    bg: &[Option<Background>; 4],
+    d: &[Demand],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    for i in 0..2 {
+        let (x, y) = (&limits[i], &limits[i + 2]);
+        for (a, b) in x.iter().zip(y) {
+            let cmp = a
+                .cover_mm
+                .total_cmp(&b.cover_mm)
+                .then_with(|| a.area_cm2.total_cmp(&b.area_cm2))
+                .then_with(|| a.diameter_mm.partial_cmp(&b.diameter_mm).unwrap_or(Equal));
+            if cmp != Equal {
+                return cmp;
+            }
+        }
+        let key = |v: Option<Background>| v.map(|r| (r.area_cm2, r.diameter_mm));
+        let cmp = x
+            .len()
+            .cmp(&y.len())
+            .then_with(|| key(bg[i]).partial_cmp(&key(bg[i + 2])).unwrap_or(Equal));
+        if cmp != Equal {
+            return cmp;
+        }
+    }
+    for case in d {
+        for f in [
+            case.design,
+            case.design_long,
+            case.normative,
+            case.normative_long,
+        ] {
+            for v in [f.n, f.m] {
+                if v[0] != v[1] {
+                    return v[0].total_cmp(&v[1]);
+                }
+            }
+        }
+    }
+    Equal
+}
+
 impl Shell {
+    fn ordered_plan<T>(
+        &self,
+        d: &[Demand],
+        limits: &RowLayout,
+        mut background: [Option<Background>; 4],
+        method: DesignMethod,
+        run: impl FnOnce(&Plan<'_>, bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // У стены Y задана моделью устойчивости. Перестановка меняет задачу.
+        let order = if self.wall.is_some() {
+            std::cmp::Ordering::Less
+        } else {
+            axis_order(limits, &background, d)
+        };
+        if !order.is_gt() {
+            let mut plan = self.make_plan(d, limits, background, method)?;
+            plan.symmetric = order.is_eq();
+            return run(&plan, false);
+        }
+        let mut shell = *self;
+        let s = &mut shell.settings;
+        std::mem::swap(&mut s.asbx, &mut s.asby);
+        std::mem::swap(&mut s.astx, &mut s.asty);
+        let mut limits = limits.clone();
+        limits.rotate_left(2);
+        background.rotate_left(2);
+        let mut plan = shell.make_plan(d, &limits, background, method)?;
+        for case in plan.uls.iter_mut().chain(&mut plan.sls) {
+            exchange_loads(case);
+        }
+        run(&plan, true).map_err(|e| format!("Во внутренних осях X′ = Y, Y′ = X. {e}"))
+    }
+
+    fn solve_rows(
+        &self,
+        d: &[Demand],
+        limits: &RowLayout,
+        background: [Option<Background>; 4],
+        method: DesignMethod,
+        mut previous: Option<RowLayout>,
+    ) -> Result<RowDesign, String> {
+        self.ordered_plan(d, limits, background, method, |plan, flipped| {
+            if let (true, Some(r)) = (flipped, &mut previous) {
+                r.rotate_left(2);
+            }
+            let mut r = plan.finish(previous)?;
+            if flipped {
+                r.strength.rotate_left(2);
+                r.rows.rotate_left(2);
+                r.verification.areas.rotate_left(2);
+                exchange_direction(&mut r.verification.strength_failure);
+                if let Ok(c) = &mut r.verification.cracks {
+                    exchange_direction(&mut c.critical);
+                }
+            }
+            Ok(r)
+        })
+    }
+
     /// Select a strength algorithm. All methods use inclined SLS strips.
     /// Each row limit is in cm²/m. Only the last row may be unbounded.
     pub fn design_rows_with_method(
@@ -424,7 +708,7 @@ impl Shell {
         background: [Option<Background>; 4],
         method: DesignMethod,
     ) -> Result<RowDesign, String> {
-        self.make_plan(d, limits, background, method)?.finish(None)
+        self.solve_rows(d, limits, background, method, None)
     }
     fn make_plan<'a>(
         &'a self,
@@ -477,12 +761,15 @@ impl Shell {
             sls.push(empty);
         }
         let plan = Plan {
+            symmetric: false,
             shell: self,
             limits,
             background,
             method,
             uls,
             sls,
+            tracker: Default::default(),
+            wood: Default::default(),
         };
         Ok(plan)
     }
@@ -494,14 +781,27 @@ impl Plan<'_> {
             Some(rows) => rows,
             None => plan.strength()?,
         };
-        let (rows, mut verification) = with_crack_cache(|| plan.service(&strength)).0?;
+        let (rows, mut verification) = with_crack_cache(|| {
+            let (rows, v) = plan.service(&strength)?;
+            for q in plan.equal_candidates(&rows) {
+                if Self::above(&strength, &q) && plan.confirmed(&q) {
+                    if let Ok(report) = plan.shell.check_rows(&plan.sls, &q) {
+                        if report.passed() {
+                            return Ok::<_, String>((q, report));
+                        }
+                    }
+                }
+            }
+            Ok((rows, v))
+        })
+        .0?;
         Shell::require_strength_rows(&strength, &rows)?;
         if !plan.accepts(&rows)? {
             return Err("Итоговая проверка прочности не пройдена".into());
         }
         if rows != strength && matches!(plan.method, DesignMethod::Angular | DesignMethod::Combined)
         {
-            if let Some(f) = self.shell.refined_strength_failure(&plan.uls, &rows)? {
+            if let Some(f) = self.angular_result(&rows)? {
                 return Err(format!(
                     "Не подтверждена прочность · сочетание {} · {:.2}°",
                     f.combination,
@@ -545,7 +845,13 @@ impl Shell {
         let method = DesignMethod::default();
         if stage == 0 {
             let limits = self.single_rows([f64::INFINITY; 4]);
-            let rows = self.make_plan(d, &limits, [None; 4], method)?.strength()?;
+            let rows = self.ordered_plan(d, &limits, [None; 4], method, |plan, flipped| {
+                let mut r = plan.strength()?;
+                if flipped {
+                    r.rotate_left(2);
+                }
+                Ok(r)
+            })?;
             let a = totals(&rows);
             Ok(Cell {
                 verified: true,
@@ -563,9 +869,13 @@ impl Shell {
         method: DesignMethod,
         previous: Option<RowLayout>,
     ) -> Result<Cell, String> {
-        let r = self
-            .make_plan(d, &self.single_rows([f64::INFINITY; 4]), [None; 4], method)?
-            .finish(previous)?;
+        let r = self.solve_rows(
+            d,
+            &self.single_rows([f64::INFINITY; 4]),
+            [None; 4],
+            method,
+            previous,
+        )?;
         let a = r.verification.areas;
         let c = r.verification.cracks?;
         let (governing_strength, governing_angle) = match method {

@@ -6,6 +6,7 @@ pub(crate) use angular::with_crack_cache;
 mod study;
 mod wood;
 pub use study::*;
+pub(crate) use wood::Tracker;
 pub use wood::{DesignMethod, WoodLimit, WoodRule};
 
 /// Distance from the corresponding face to the axis (mm), steel area (cm²/m).
@@ -235,7 +236,6 @@ impl StripRows {
             let width = row_width(
                 self.diameter[f],
                 g.h,
-                f,
                 at[f],
                 g.h / 2. - z.abs(),
                 phi3,
@@ -279,20 +279,20 @@ impl StripRows {
 }
 // Only for ULS feasibility. Keep the first witness, distinguish short and sustained
 // strengths and never combine separate full/long SLS pairs.
-fn nonzero_strength(cases: &[Combined]) -> Vec<(u64, Forces, f64)> {
-    let mut list: Vec<(u64, Forces, f64)> = Vec::new();
+fn nonzero_strength(cases: &[Combined]) -> Vec<(u64, Forces, Duration)> {
+    let mut list: Vec<(u64, Forces, Duration)> = Vec::new();
     for c in cases {
-        for (f, rb) in c.strength(0) {
+        for (f, duration) in c.strength(0) {
             if f.n == [0.; 3] && f.m == [0.; 3] {
                 continue;
             }
             if list
                 .iter()
-                .any(|(_, v, r)| *r == rb && v.n == f.n && v.m == f.m)
+                .any(|(_, v, r)| *r == duration && v.n == f.n && v.m == f.m)
             {
                 continue;
             }
-            list.push((c.id, f, rb));
+            list.push((c.id, f, duration));
         }
     }
     list
@@ -302,11 +302,11 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
     if states.is_empty() {
         return None;
     }
-    for &(id, f, factor) in &states {
+    for &(id, f, duration) in &states {
         for angle in f.principal_angles() {
             let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
             let mut q = strip.section(g, false);
-            q.rb *= factor;
+            duration.apply(&mut q);
             if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
                 .is_none()
             {
@@ -320,9 +320,9 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
     for &angle in angles {
         let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
         let sec = strip.section(g, false);
-        for &(id, f, factor) in &states {
+        for &(id, f, duration) in &states {
             let mut q = sec;
-            q.rb *= factor;
+            duration.apply(&mut q);
             if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
                 .is_none()
             {
@@ -783,10 +783,6 @@ impl Search<'_> {
                 };
                 best = upper;
             }
-            let mut order = [0, 1, 2, 3];
-            if let Some(guess) = hint {
-                order.sort_by_key(|&i| guess[i].saturating_sub(lower[i]));
-            }
             // First contract all groups together. Starting coordinate descent
             // from four saturated groups can leave an entire compression face
             // at its limit just to save one small area on the opposite face.
@@ -804,37 +800,67 @@ impl Search<'_> {
                     }
                 }
             }
-            for j in (1..=depth).rev() {
+            // При равном приоритете групп первый спуск может оставить лишнюю
+            // арматуру на второй оси. Начинаем оба спуска с одной раскладки.
+            let start = best;
+            let ordered = |mut order: [usize; 4]| {
+                if let Some(guess) = hint {
+                    order.sort_by_key(|&i| guess[i].saturating_sub(lower[i]));
+                }
+                order
+            };
+            let first = ordered([0, 1, 2, 3]);
+            let second = ordered([2, 3, 0, 1]);
+            let compare_axes = cracks && self.group.wall.is_none();
+            let mut descend = |order: [usize; 4]| {
+                let mut best = start;
+                for j in (1..=depth).rev() {
+                    for i in order {
+                        let mut q = best;
+                        q[i] = self.limits[i]
+                            .iter()
+                            .take(j)
+                            .fold(0u32, |a, r| a.saturating_add(units(r.area_cm2)))
+                            .max(lower[i]);
+                        if q[i] < best[i] && self.trial(q, cracks) {
+                            best = q
+                        }
+                    }
+                }
                 for i in order {
+                    if lower[i] == best[i] {
+                        continue;
+                    }
+                    let mut lo = lower[i];
                     let mut q = best;
-                    q[i] = self.limits[i]
-                        .iter()
-                        .take(j)
-                        .fold(0u32, |a, r| a.saturating_add(units(r.area_cm2)))
-                        .max(lower[i]);
-                    if q[i] < best[i] && self.trial(q, cracks) {
-                        best = q
-                    }
-                }
-            }
-            for i in order {
-                if lower[i] == best[i] {
-                    continue;
-                }
-                let mut lo = lower[i];
-                let mut q = best;
-                q[i] = lo;
-                if self.trial(q, cracks) {
-                    best = q;
-                    continue;
-                }
-                while best[i] - lo > 1 {
-                    q[i] = lo + (best[i] - lo) / 2;
+                    q[i] = lo;
                     if self.trial(q, cracks) {
-                        best = q
-                    } else {
-                        lo = q[i]
+                        best = q;
+                        continue;
                     }
+                    while best[i] - lo > 1 {
+                        q[i] = lo + (best[i] - lo) / 2;
+                        if self.trial(q, cracks) {
+                            best = q
+                        } else {
+                            lo = q[i]
+                        }
+                    }
+                }
+                best
+            };
+            best = descend(first);
+            let active = |i: &usize| start[*i] > lower[*i];
+            if compare_axes
+                && first
+                    .iter()
+                    .filter(|&i| active(i))
+                    .ne(second.iter().filter(|&i| active(i)))
+            {
+                let alternate = descend(second);
+                let cost = |q: Units| q.into_iter().map(u64::from).sum::<u64>();
+                if cost(alternate) < cost(best) {
+                    best = alternate;
                 }
             }
             return Ok(best);
@@ -1222,3 +1248,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reserve_tests;

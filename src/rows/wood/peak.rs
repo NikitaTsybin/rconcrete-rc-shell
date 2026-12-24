@@ -1,15 +1,5 @@
 //! Per-action peaks ranked by strain.
 impl Shell {
-    pub(crate) fn refined_strength_failure(
-        &self,
-        demands: &[Demand],
-        rows: &RowLayout,
-    ) -> Result<Option<Direction>, String> {
-        let (g, raw) = prepare(self, rows, demands)?;
-        let (cases, _) = actions(&g, &raw, rows)?;
-        Ok(confirm(&g, &cases, rows))
-    }
-
     /// Integer angles and principal directions, including both wall eccentricities.
     pub fn integer_strength_failure(
         &self,
@@ -24,6 +14,145 @@ impl Shell {
 }
 use super::*;
 
+// Only for sizing. Keep each action's candidate angles separate.
+// Previous maxima are seeds, not a substitute for sampling the whole circle.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    hints: std::collections::BTreeMap<(u64, Duration, usize), usize>,
+    seen: Vec<(RowLayout, Stage)>,
+}
+enum Stage {
+    Coarse(Vec<(State, Vec<usize>)>),
+    Failed(Direction),
+    Final(Option<Direction>),
+}
+impl Tracker {
+    pub(crate) fn check(
+        &mut self,
+        shell: &Shell,
+        d: &[Demand],
+        rows: &RowLayout,
+        finish: bool,
+    ) -> Result<Option<Direction>, String> {
+        let idx = if let Some(i) = self.seen.iter().position(|(r, _)| r == rows) {
+            i
+        } else {
+            let (g, raw) = prepare(shell, rows, d)?;
+            let (cases, _) = actions(&g, &raw, rows)?;
+            let stage = self.survey(&g, &cases, rows);
+            self.seen.push((rows.clone(), stage));
+            self.seen.len() - 1
+        };
+        match &self.seen[idx].1 {
+            Stage::Failed(f) => Ok(Some(*f)),
+            Stage::Final(result) => Ok(*result),
+            Stage::Coarse(_) if !finish => Ok(None),
+            Stage::Coarse(pending) => {
+                let (g, _) = prepare(shell, rows, d)?;
+                let result = refine(&g, rows, pending);
+                self.seen[idx].1 = Stage::Final(result);
+                Ok(result)
+            }
+        }
+    }
+    fn survey(&mut self, g: &Group, cases: &[Combined], rows: &RowLayout) -> Stage {
+        let mut grid = SearchGrid {
+            g,
+            rows,
+            strips: (0..180).map(|_| None).collect(),
+        };
+        let mut pending = Vec::new();
+        let mut variants = std::collections::BTreeMap::new();
+        for s in states(cases) {
+            // При чисто мембранном воздействии возможен переход через N = 0
+            // без пика деформаций. Сохраняем исходную сетку для этого РСУ.
+            if s.f.m == [0.; 3] {
+                let mut rank = [0.; 180];
+                for (j, score) in rank.iter_mut().enumerate() {
+                    match grid.probe(s, j, true) {
+                        Err(_) => {
+                            return Stage::Failed(Direction {
+                                combination: s.id,
+                                angle_rad: (j as f64).to_radians(),
+                            })
+                        }
+                        Ok(v) => *score = v.unwrap_or(f64::INFINITY),
+                    }
+                }
+                let centers = (0..180)
+                    .filter(|&j| {
+                        let (l, v, r) = (rank[(j + 179) % 180], rank[j], rank[(j + 1) % 180]);
+                        !v.is_finite() || (v >= l && v >= r && (v > l || v > r))
+                    })
+                    .collect();
+                pending.push((s, centers));
+                continue;
+            }
+            let slot = variants.entry((s.id, s.duration)).or_insert(0usize);
+            let key = (s.id, s.duration, *slot);
+            *slot += 1;
+            let mut centers = Vec::new();
+            match grid.locate(s, self.hints.get(&key).copied(), Some(&mut centers)) {
+                Err(j) => {
+                    self.hints.insert(key, j);
+                    return Stage::Failed(Direction {
+                        combination: s.id,
+                        angle_rad: (j as f64).to_radians(),
+                    });
+                }
+                Ok(j) => {
+                    self.hints.insert(key, j);
+                }
+            }
+            pending.push((s, centers));
+        }
+        Stage::Coarse(pending)
+    }
+}
+fn refine(g: &Group, rows: &RowLayout, pending: &[(State, Vec<usize>)]) -> Option<Direction> {
+    for (s, centers) in pending {
+        let trial = |a: f64| {
+            let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
+            let mut q = strip.section(g, false);
+            s.duration.apply(&mut q);
+            q.row_equilibrium(s.f.angle(a), &strip.bars, false, None)
+                .is_none()
+        };
+        for a in s.f.principal_angles() {
+            if trial(a) {
+                return Some(Direction {
+                    combination: s.id,
+                    angle_rad: a,
+                });
+            }
+        }
+        let mut used = [false; 1800];
+        for &j in centers {
+            for k in 1..=9 {
+                for n in [(j * 10 + k) % 1800, (j * 10 + 1800 - k) % 1800] {
+                    if std::mem::replace(&mut used[n], true) {
+                        continue;
+                    }
+                    let a = (n as f64 / 10.).to_radians();
+                    if trial(a) {
+                        return Some(Direction {
+                            combination: s.id,
+                            angle_rad: a,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+pub(super) fn confirm_trial(g: &Group, cases: &[Combined], rows: &RowLayout) -> Option<Direction> {
+    match Tracker::default().survey(g, cases, rows) {
+        Stage::Coarse(v) => refine(g, rows, &v),
+        Stage::Failed(f) => Some(f),
+        Stage::Final(result) => result,
+    }
+}
 // Verify the principal directions and the full degree grid first. A narrow
 // failure may lie strictly between two valid integer angles. Refine both
 // sides of every local strain peak, independently for each load state.
@@ -40,8 +169,8 @@ pub(in crate::rows) fn confirm(
         rows,
         strips: (0..180).map(|_| None).collect(),
     };
-    for (id, f, rb) in nonzero_strength(cases) {
-        let state = State { id, f, rb };
+    for (id, f, duration) in nonzero_strength(cases) {
+        let state = State { id, f, duration };
         let at = |deg: f64| Direction {
             combination: id,
             angle_rad: deg.to_radians(),
@@ -67,7 +196,7 @@ pub(in crate::rows) fn confirm(
                 let dir = at((j as f64 + step as f64 / 10.).rem_euclid(180.));
                 let strip = StripRows::new(rows, g.h, dir.angle_rad, g.settings.diameter_mm);
                 let mut sec = strip.section(g, false);
-                sec.rb *= rb;
+                duration.apply(&mut sec);
                 if sec
                     .row_equilibrium(f.angle(dir.angle_rad), &strip.bars, false, None)
                     .is_none()
@@ -156,7 +285,7 @@ impl SearchGrid<'_> {
         });
         let nm = s.f.angle(a);
         let mut section = *sec;
-        section.rb *= s.rb;
+        s.duration.apply(&mut section);
         let state = section
             .row_equilibrium(nm, &strip.bars, false, None)
             .ok_or(j)?;
@@ -168,6 +297,14 @@ impl SearchGrid<'_> {
     }
 
     fn action(&mut self, s: State, last: Option<usize>) -> Result<usize, usize> {
+        self.locate(s, last, None)
+    }
+    fn locate(
+        &mut self,
+        s: State,
+        last: Option<usize>,
+        targets: Option<&mut Vec<usize>>,
+    ) -> Result<usize, usize> {
         let mut u = [-1.; 180];
         let mut fallback = false;
         let mut best = 0;
@@ -195,6 +332,45 @@ impl SearchGrid<'_> {
         let candidates = peaks(&u);
         if candidates.is_empty() {
             fallback = true;
+        }
+        if let Some(centers) = targets {
+            // Resolve every bracket, keeping secondary peaks as well.
+            for j in candidates {
+                for k in (3..=12).step_by(3) {
+                    visit((j + k) % 180, &mut u, &mut fallback)?;
+                    visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                }
+            }
+            for j in (0..180).step_by(3) {
+                let (l, v, r) = (u[(j + 177) % 180], u[j], u[(j + 3) % 180]);
+                if l >= 0. && r >= 0. && v >= l && v >= r && (v > l || v > r) {
+                    for k in 1..=2 {
+                        visit((j + k) % 180, &mut u, &mut fallback)?;
+                        visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                    }
+                }
+            }
+            if let Some(j) = last {
+                for k in 1..=2 {
+                    visit((j + k) % 180, &mut u, &mut fallback)?;
+                    visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                }
+            }
+            if fallback {
+                for j in 0..180 {
+                    visit(j, &mut u, &mut fallback)?;
+                }
+            }
+            for j in 0..180 {
+                let (l, v, r) = (u[(j + 179) % 180], u[j], u[(j + 1) % 180]);
+                if l >= 0. && r >= 0. && v >= l && v >= r && (v > l || v > r) {
+                    centers.push(j);
+                }
+            }
+            if !centers.contains(&best) {
+                centers.push(best);
+            }
+            return Ok(best);
         }
         for j in candidates {
             let mut center = j;
@@ -276,6 +452,22 @@ mod tests {
             normative_long: Forces::default(),
         }];
         assert!(s.integer_strength_failure(&d, &bars).unwrap().is_none());
+        let mut tracker = Tracker::default();
+        assert!(tracker.check(&s, &d, &bars, false).unwrap().is_none());
+        let narrow = tracker.check(&s, &d, &bars, true).unwrap().unwrap();
+        assert_eq!(narrow.combination, 17);
+        assert!((134.0..135.0).contains(&narrow.angle_rad.to_degrees()));
+        let stronger = s.single_rows([30., 30., 50., 30.]);
+        assert!(tracker.check(&s, &d, &stronger, true).unwrap().is_none());
+        assert_eq!(
+            tracker
+                .check(&s, &d, &bars, true)
+                .unwrap()
+                .unwrap()
+                .angle_rad,
+            narrow.angle_rad
+        );
+        assert_eq!(tracker.seen.len(), 2);
         let hit = s.check_rows(&d, &bars).unwrap().strength_failure.unwrap();
         assert_eq!(hit.combination, 17);
         assert!((134.0..135.0).contains(&hit.angle_rad.to_degrees()));

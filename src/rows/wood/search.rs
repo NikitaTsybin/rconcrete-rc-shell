@@ -111,13 +111,13 @@ impl Strip {
         &self,
         model: &mut Model,
         q: V,
-        rb: f64,
+        duration: Duration,
         [n, m]: [f64; 2],
         dn: f64,
         dm: f64,
     ) -> (f64, V) {
         let mut sec = self.sec;
-        sec.rb *= rb;
+        duration.apply(&mut sec);
         let mut grad = [0.; 4];
         for &(j, w) in &self.map {
             grad[j] += 0.1 * sec.rs * w
@@ -184,7 +184,7 @@ fn linearize(
                 axes[j].excursion(
                     model,
                     q,
-                    s.rb,
+                    s.duration,
                     [f.n[j], f.m[j]],
                     sign * f.n[2],
                     sign * f.m[2],
@@ -205,7 +205,7 @@ fn linearize(
         if let Cut::Local(i, j) = cut {
             let s = data[i];
             let a = (j as f64).to_radians();
-            Strip::new(g, rows, limits, a).excursion(model, q, s.rb, s.f.angle(a), 0., 0.);
+            Strip::new(g, rows, limits, a).excursion(model, q, s.duration, s.f.angle(a), 0., 0.);
         }
     }
 }

@@ -217,6 +217,8 @@ pub struct Group {
 }
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Wall {
+    /// Ключ одной физической группы КЭ для wall_value_for. Для нескольких
+    /// представлений одной группы используйте Group::displays.
     pub surface: usize,
     pub height_m: f64,
     pub effective_m: f64,
@@ -428,17 +430,64 @@ struct Combined {
     reverse: BTreeMap<usize, [Option<Forces>; 2]>,
     wall_errors: BTreeMap<usize, String>,
 }
+// Длительность задаёт сам набор усилий, включая обратный эксцентриситет стены.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Duration {
+    Short,
+    Sustained,
+}
+impl Duration {
+    fn concrete_factor(self) -> f64 {
+        match self {
+            Self::Short => 1.,
+            Self::Sustained => 0.9,
+        }
+    }
+    // Только первая группа. Передаётся исходное расчётное сечение полосы.
+    fn apply(self, section: &mut ndm::Section) {
+        section.rb *= self.concrete_factor();
+        if self == Self::Sustained {
+            // СП 63.13330.2018, табл. 6.14 для поддерживаемых А400 и А500.
+            section.rsc = section.rs.min(500.);
+        }
+    }
+}
+#[test]
+fn steel_compression_depends_on_design_duration() {
+    for (steel, rs, short, long, service) in
+        [(0, 435., 400., 435., 500.), (1, 340., 340., 340., 400.)]
+    {
+        let settings = Settings {
+            steel,
+            ..Settings::default()
+        };
+        let original = settings.section(300., 40., 40., false);
+        for (duration, rsc, ratio) in [
+            (Duration::Short, short, 1.),
+            (Duration::Sustained, long, 0.9),
+        ] {
+            let mut q = original;
+            duration.apply(&mut q);
+            assert_eq!(q.rb, original.rb * ratio);
+            assert_eq!(q.rs, rs);
+            assert_eq!(q.steel(-0.0025), -rsc);
+            assert_eq!(q.steel(-0.001), -200.);
+        }
+        let service_section = settings.section(300., 40., 40., true);
+        assert_eq!(service_section.rsc, service);
+    }
+}
 impl Combined {
-    fn strength(&self, i: usize) -> impl Iterator<Item = (Forces, f64)> + '_ {
+    fn strength(&self, i: usize) -> impl Iterator<Item = (Forces, Duration)> + '_ {
         let reverse = self.reverse.get(&i).copied().unwrap_or_default();
         [
-            (Some(self.design[i]), 1.),
-            (reverse[0], 1.),
-            (Some(self.design_long[i]), 0.9),
-            (reverse[1], 0.9),
+            (Some(self.design[i]), Duration::Short),
+            (reverse[0], Duration::Short),
+            (Some(self.design_long[i]), Duration::Sustained),
+            (reverse[1], Duration::Sustained),
         ]
         .into_iter()
-        .filter_map(|(value, rb)| value.map(|forces| (forces, rb)))
+        .filter_map(|(value, duration)| value.map(|forces| (forces, duration)))
     }
 }
 impl Group {
@@ -471,7 +520,18 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
         return Err("Нет расчётных сечений".into());
     }
     let mut assigned = vec![false; input.display_count];
+    let mut surfaces = BTreeMap::new();
     for group in &input.groups {
+        if input.groups.len() > 1 {
+            if let Some(wall) = group.wall {
+                if let Some(first) = surfaces.insert(wall.surface, group.id) {
+                    return Err(format!(
+                        "Повторный индекс поверхности стены {} у групп {} и {}",
+                        wall.surface, first, group.id
+                    ));
+                }
+            }
+        }
         group.validate_aliases(input)?;
         if group.displays.is_empty() {
             return Err(format!("Не задан индекс сечения {}", group.id));
@@ -689,10 +749,45 @@ fn ramp_uses_tensile_breakpoint_for_both_bending_signs() {
         );
     }
 }
+// Высота зоны положительных деформаций до появления трещины.
+// При растяжении обеих граней нейтральная ось вне сечения.
+fn tensile_zone(h: f64, pre: ndm::State) -> f64 {
+    let half = 0.5 * h * pre.k.abs();
+    let low = pre.e - half;
+    let high = pre.e + half;
+    if high <= 0. {
+        0.
+    } else if low >= 0. {
+        h
+    } else {
+        h * (high / (high - low))
+    }
+}
+
+#[test]
+fn tensile_zone_tracks_extreme_strains() {
+    for sign in [-1., 1.] {
+        let depth = |e, k| {
+            tensile_zone(
+                200.,
+                ndm::State {
+                    e,
+                    k: sign * k,
+                    residual: 0.,
+                },
+            )
+        };
+        assert_eq!(depth(0.0001, 0.), 200.);
+        assert_eq!(depth(0.0001, 1e-14), 200.);
+        assert_eq!(depth(0.0001, 0.000001), 200.);
+        assert!((depth(-0.00005, 0.000001) - 50.).abs() < 1e-9);
+        assert_eq!(depth(0., 0.000001), 100.);
+        assert_eq!(depth(-0.0002, 0.000001), 0.);
+    }
+}
 fn row_width(
     diameter: f64,
     h: f64,
-    layer: usize,
     area: f64,
     cover: f64,
     phi3: f64,
@@ -703,18 +798,7 @@ fn row_width(
     if sigma <= 0. {
         return 0.;
     }
-    let neutral = if precrack.k.abs() > 1e-14 {
-        -precrack.e / precrack.k
-    } else {
-        0.
-    };
-    let xt = if precrack.k.abs() < 1e-14 {
-        h
-    } else if layer == 0 {
-        neutral + h * 0.5
-    } else {
-        h * 0.5 - neutral
-    };
+    let xt = tensile_zone(h, precrack);
     let tension_height = xt.max(2. * cover).min(0.5 * h).max(0.);
 
     let spacing = (0.5 * 1000. * tension_height / (100. * area) * diameter)
@@ -1361,10 +1445,13 @@ mod tests {
         assert!(cell.crack_long.is_finite() && cell.crack_long >= 0.);
         assert_eq!(result.physical_count, 1);
         // Both strength variants are checked independently, including reduced Rb.
-        for (load, rb_factor) in [([0., 20.], 1.), ([0., 8.], 0.9)] {
+        for (load, duration) in [
+            ([0., 20.], Duration::Short),
+            ([0., 8.], Duration::Sustained),
+        ] {
             let (areas, cover) = directional(cell.areas, Settings::default(), 0.);
             let mut section = Settings::default().section(200., cover[0], cover[1], false);
-            section.rb *= rb_factor;
+            duration.apply(&mut section);
             assert!(section.equilibrium(load, areas, false, None).is_some());
         }
     }

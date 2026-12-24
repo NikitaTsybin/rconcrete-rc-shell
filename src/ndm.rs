@@ -23,7 +23,7 @@ pub struct Stats {
     pub seed_attempts: usize,
     pub fallback_calls: usize,
 }
-thread_local! { static STATS: std::cell::Cell<Stats> = std::cell::Cell::new(Stats{equilibrium_calls:0,seed_attempts:0,fallback_calls:0}); }
+thread_local! { static STATS: std::cell::Cell<Stats> = std::cell::Cell::new(Stats::default()); }
 pub fn reset_stats() {
     STATS.with(|s| s.set(Stats::default()));
 }
@@ -367,16 +367,17 @@ impl Section {
         // each curvature, then solve moment equilibrium in curvature. This
         // avoids a singular two-variable Newton step near a material plateau.
         count(|s| s.fallback_calls += 1);
-        let axial = |k: f64| -> Option<(f64, f64)> {
-            let [mut left, mut right] = self.bounds(k, tension);
+        let axial_interval = |k: f64| {
+            let [left, right] = self.bounds(k, tension);
             if left > right {
                 return None;
             }
-            let mut fl = self.row_nm(left, k, rows, tension)[0] - target[0];
+            let fl = self.row_nm(left, k, rows, tension)[0] - target[0];
             let fr = self.row_nm(right, k, rows, tension)[0] - target[0];
-            if fl * fr > 0. {
-                return None;
-            }
+            (fl * fr <= 0.).then_some((left, right, fl))
+        };
+        let axial = |k: f64| -> Option<(f64, f64)> {
+            let (mut left, mut right, mut fl) = axial_interval(k)?;
             for _ in 0..60 {
                 let middle = (left + right) * 0.5;
                 let fm = self.row_nm(middle, k, rows, tension)[0] - target[0];
@@ -390,46 +391,84 @@ impl Section {
             let e = (left + right) * 0.5;
             Some((e, self.row_nm(e, k, rows, tension)[1] - target[1]))
         };
+        let accept = |e, k| {
+            let error = norm(residual(e, k));
+            (error < 1e-10).then_some(State {
+                e,
+                k,
+                residual: error,
+            })
+        };
+        let bracket = |mut left: f64, mut right: f64, mut fl: f64| {
+            for _ in 0..55 {
+                let middle = (left + right) * 0.5;
+                let (e, fm) = axial(middle)?;
+                if let Some(state) = accept(e, middle) {
+                    return Some(state);
+                }
+                if fl * fm <= 0. {
+                    right = middle;
+                } else {
+                    left = middle;
+                    fl = fm;
+                }
+            }
+            None
+        };
+        // При фиксированной N момент на устойчивой ветви убывает с ростом k.
+        // Сохраняем переходы, где корень возможен у края допустимой области.
+        let mut edges = Vec::new();
         let mut previous: Option<(f64, f64)> = None;
+        let mut last_k = kl;
         for i in 0..=128 {
             let k = kl + (kr - kl) * i as f64 / 128.;
             if let Some((e, f)) = axial(k) {
-                let error = norm(residual(e, k));
-                if error < 1e-10 {
-                    return Some(State {
-                        e,
-                        k,
-                        residual: error,
-                    });
+                if let Some(state) = accept(e, k) {
+                    return Some(state);
                 }
                 if let Some((kp, fp)) = previous {
                     if f * fp < 0. {
-                        let (mut left, mut right, mut fl) = (kp, k, fp);
-                        for _ in 0..55 {
-                            let middle = (left + right) * 0.5;
-                            let Some((e, fm)) = axial(middle) else {
-                                break;
-                            };
-                            let error = norm(residual(e, middle));
-                            if error < 1e-10 {
-                                return Some(State {
-                                    e,
-                                    k: middle,
-                                    residual: error,
-                                });
-                            }
-                            if fl * fm <= 0. {
-                                right = middle;
-                            } else {
-                                left = middle;
-                                fl = fm;
-                            }
+                        if let Some(state) = bracket(kp, k, fp) {
+                            return Some(state);
                         }
                     }
+                } else if i > 0 && f < 0. {
+                    edges.push((k, f, last_k));
                 }
                 previous = Some((k, f));
-            } else {
-                previous = None;
+            } else if let Some((kp, fp)) = previous.take() {
+                if fp > 0. {
+                    edges.push((kp, fp, k));
+                }
+            }
+            last_k = k;
+        }
+        // Только после отказа обычного поиска. Уточняем край по достижимости N
+        // без вложенного решения по e. Сам край ещё не означает равновесия.
+        for (start, f, mut outside) in edges {
+            let mut inside = start;
+            for _ in 0..40 {
+                let mid = (inside + outside) * 0.5;
+                if mid == inside || mid == outside {
+                    break;
+                }
+                if axial_interval(mid).is_some() {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            let Some((e, fe)) = axial(inside) else {
+                continue;
+            };
+            if let Some(state) = accept(e, inside).or_else(|| {
+                if f * fe < 0. {
+                    bracket(start, inside, f)
+                } else {
+                    None
+                }
+            }) {
+                return Some(state);
             }
         }
         None // Failure to converge is NOT a proof of strength or safety.
@@ -689,6 +728,60 @@ mod tests {
             rt: 1.55,
             rs: 435.,
             rsc: 400.,
+        }
+    }
+    #[test]
+    fn equilibrium_at_axial_edges_without_external_seed() {
+        let sec = Section {
+            h: 1100.,
+            ab: 56.,
+            at: 44.,
+            rb: 22.,
+            eb: 36000.,
+            rt: 2.1,
+            rs: 435.,
+            rsc: 400.,
+        };
+        // Усилия и площади четырёх рядов в наклонной полосе у границы равновесия.
+        for ([n, m], [a, b, c, d]) in [
+            (
+                [1156.10850, 423.02417],
+                [7.487013, 15.989265, 6.392842, 6.173529],
+            ),
+            (
+                [1155.57957, 422.13102],
+                [7.513608, 15.934416, 6.370912, 6.195458],
+            ),
+            (
+                [1155.04707, 421.23817],
+                [7.540205, 15.879564, 6.348981, 6.217389],
+            ),
+            (
+                [1918.02237, -270.96916],
+                [4.488152, 16.296100, 16.263958, 11.586135],
+            ),
+            (
+                [1919.26889, -269.90279],
+                [4.467145, 16.338478, 16.306252, 11.531904],
+            ),
+        ] {
+            let bars = [(a, -494.), (b, -462.), (c, 506.), (d, 478.)];
+            let state = sec
+                .row_equilibrium([n, m], &bars, false, None)
+                .expect("edge equilibrium");
+            let [lo, hi] = sec.bounds(state.k, false);
+            assert!((lo..=hi).contains(&state.e));
+            assert!(bars
+                .iter()
+                .all(|&(_, z)| (state.e + z * state.k).abs() <= 0.025));
+            let [ni, mi] = sec.row_nm(state.e, state.k, &bars, false);
+            let err = (ni - n * 1000.).hypot((mi - m * 1e6) / 550.)
+                / (n * 1000.).abs().max(m.abs() * 1e6 / 550.);
+            assert!(err < 1e-10);
+            // Запас при той же N меньше 0,25 кН·м/м во всех пяти примерах.
+            assert!(sec
+                .row_equilibrium([n, m + m.signum()], &bars, false, None)
+                .is_none());
         }
     }
     #[test]

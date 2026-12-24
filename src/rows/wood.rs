@@ -2,6 +2,7 @@
 use super::*;
 mod peak;
 pub(super) use peak::confirm as confirm_strength;
+pub(crate) use peak::Tracker;
 mod search;
 pub(crate) use peak::governing;
 
@@ -41,9 +42,9 @@ struct Axis<'a> {
     bars: &'a [(f64, f64)],
 }
 impl Axis<'_> {
-    fn capacity(&self, n: f64, sign: f64, rb: f64) -> f64 {
+    fn capacity(&self, n: f64, sign: f64, duration: Duration) -> f64 {
         let mut sec = self.sec;
-        sec.rb *= rb;
+        duration.apply(&mut sec);
         let h = sec.h;
         let dt = h - if sign > 0. { sec.ab } else { sec.at };
         let target = n * 1000.;
@@ -145,21 +146,21 @@ impl Axes {
         let [n, m] = shift(s.f, i, t);
         if crate::table::screening() {
             let mut sec = axis.sec;
-            sec.rb *= s.rb;
+            s.duration.apply(&mut sec);
             if let Some(ok) = crate::table::classify(sec, axis.bars, [n, m]) {
                 return ok;
             }
         }
         let sign = if m >= 0. { 1. } else { -1. };
-        axis.capacity(n, sign, s.rb) >= m.abs() - 1e-8
-            && axis.capacity(n, -sign, s.rb) >= -m.abs() - 1e-8
+        axis.capacity(n, sign, s.duration) >= m.abs() - 1e-8
+            && axis.capacity(n, -sign, s.duration) >= -m.abs() - 1e-8
     }
     fn check(&self, s: State, i: usize, t: f64) -> bool {
         self.verify_strip(s, i, t, true)
     }
     fn verify_strip(&self, s: State, i: usize, t: f64, allow_table: bool) -> bool {
         let mut sec = self.sections[i];
-        sec.rb *= s.rb;
+        s.duration.apply(&mut sec);
         let [n, m] = shift(s.f, i, t);
         if allow_table && crate::table::screening() {
             if let Some(ok) = crate::table::classify(sec, &self.strips[i].bars, [n, m]) {
@@ -172,7 +173,7 @@ impl Axes {
     fn trial(&self, s: State, rule: WoodRule) -> WoodLimit {
         let result = |sign, k| WoodLimit {
             combination: s.id,
-            sustained: s.rb < 1.,
+            sustained: s.duration == Duration::Sustained,
             sign,
             k,
         };
@@ -258,12 +259,12 @@ fn admissible(rule: WoodRule, mut ok: impl FnMut(usize, f64) -> bool) -> Option<
 struct State {
     id: u64,
     f: Forces,
-    rb: f64,
+    duration: Duration,
 }
 fn states(cases: &[Combined]) -> Vec<State> {
     return nonzero_strength(cases)
         .into_iter()
-        .map(|(id, f, rb)| State { id, f, rb })
+        .map(|(id, f, duration)| State { id, f, duration })
         .collect();
 }
 
@@ -276,7 +277,13 @@ enum Cut {
 fn wall_states(cases: &[Combined]) -> Vec<State> {
     cases
         .iter()
-        .flat_map(|c| c.strength(0).map(move |(f, rb)| State { id: c.id, f, rb }))
+        .flat_map(|c| {
+            c.strength(0).map(move |(f, duration)| State {
+                id: c.id,
+                f,
+                duration,
+            })
+        })
         .collect()
 }
 struct Checks<'a> {
@@ -330,7 +337,7 @@ impl Checks<'_> {
                     let a = (j as f64).to_radians();
                     let strip = StripRows::new(rows, self.g.h, a, self.g.settings.diameter_mm);
                     let mut sec = strip.section(self.g, false);
-                    sec.rb *= self.data[i].rb;
+                    self.data[i].duration.apply(&mut sec);
                     sec.row_equilibrium(self.data[i].f.angle(a), &strip.bars, false, None)
                         .is_some()
                 }
@@ -515,7 +522,7 @@ impl Shell {
                 let rows = make(q);
                 if g.wall.is_none() {
                     return checks.test(&rows, full)
-                        && (!full || !confirm || confirm_strength(&g, &c, &rows).is_none());
+                        && (!full || !confirm || peak::confirm_trial(&g, &c, &rows).is_none());
                 }
                 let Ok((cases, _)) = actions(&g, &c, &rows) else {
                     return false;
@@ -533,7 +540,7 @@ impl Shell {
                     maxima: std::mem::take(&mut checks.maxima),
                 };
                 let ok = current.test(&rows, full)
-                    && (!full || !confirm || confirm_strength(&g, &cases, &rows).is_none());
+                    && (!full || !confirm || peak::confirm_trial(&g, &cases, &rows).is_none());
                 checks.active = current.active;
                 checks.maxima = current.maxima;
                 ok
@@ -754,16 +761,19 @@ mod tests {
             };
             for n in [-4200., -200., 0., 300.] {
                 for sign in [1., -1.] {
-                    for factor in [0.9, 1.] {
-                        let m = axis.capacity(n, sign, factor);
+                    for duration in [Duration::Sustained, Duration::Short] {
+                        let m = axis.capacity(n, sign, duration);
                         assert!(m.is_finite() && m > 0.);
                         let mut sec = axis.sec;
-                        sec.rb *= factor;
+                        duration.apply(&mut sec);
                         let ok = |r: f64| {
                             sec.row_equilibrium([n, sign * m * r], axis.bars, false, None)
                                 .is_some()
                         };
-                        assert!(ok(0.999) && !ok(1.001), "{count} {sign} {factor} {n} {m}");
+                        assert!(
+                            ok(0.999) && !ok(1.001),
+                            "{count} {sign} {duration:?} {n} {m}"
+                        );
                     }
                 }
             }
@@ -827,7 +837,13 @@ mod tests {
             let q = s
                 .initial_strength(&loads, &plan, [None; 4], method)
                 .unwrap();
-            assert!(s.check_rows(&loads, &q).unwrap().strength_failure.is_none());
+            let hit = s.check_rows(&loads, &q).unwrap().strength_failure;
+            assert!(
+                hit.is_none(),
+                "{method:?} {:?} {:?}",
+                totals(&q),
+                hit.map(|d| d.angle_rad.to_degrees())
+            );
         }
     }
     #[test]
@@ -862,14 +878,5 @@ mod tests {
             .check_rows_with_law(&loads, &recovered, CrackLaw::FullTension)
             .unwrap()
             .passed());
-    }
-}
-
-impl Shell {
-    pub(crate) fn angular_check(&self, d: &[Demand], rows: &RowLayout) -> Result<bool, String> {
-        let (g, raw) = prepare(self, rows, d)?;
-        let (c, _) = actions(&g, &raw, rows)?;
-        let data = states(&c);
-        Ok(peak::check(&g, rows, &data, &mut vec![None; data.len()]).is_none())
     }
 }
