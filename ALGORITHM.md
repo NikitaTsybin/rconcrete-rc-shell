@@ -97,11 +97,23 @@ I_p=b\sum_j E_{b,j}\frac{v_j^{p+1}-u_j^{p+1}}{p+1}+
 \sum_i A_i'(E_{s,i}-E_{b,i})z_i^p.
 $$
 
-$$
-\begin{bmatrix} I_0&I_1\\-I_1&-I_2\end{bmatrix}
-\begin{bmatrix}\Delta\varepsilon_0\\\Delta\kappa\end{bmatrix}
-=\begin{bmatrix} N-N_{int}\\M-M_{int}\end{bmatrix}.
-$$
+Поправки к деформации середины сечения и кривизне находим из системы
+
+```math
+\begin{bmatrix}
+ I_0 & I_1 \\
+ -I_1 & -I_2
+\end{bmatrix}
+\begin{bmatrix}
+ \Delta\varepsilon_0 \\
+ \Delta\kappa
+\end{bmatrix}
+=
+\begin{bmatrix}
+ N-N_{int} \\
+ M-M_{int}
+\end{bmatrix}.
+```
 
 На каждом шаге решается система 2×2. После изменения деформаций границы участков и касательные модули могут измениться. Поэтому равновесие ищется итерационно, с проверкой допустимых деформаций, невязки и уменьшением шага. При потере сходимости используются резервные способы поиска. Отсутствие найденного решения не доказывает физического разрушения.
 
