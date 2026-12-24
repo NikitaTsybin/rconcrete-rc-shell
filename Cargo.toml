@@ -3,7 +3,7 @@ name = "rconcrete-rc-shell"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Reinforced concrete shell design and fixed-area verification for plates and walls"
+description = "Библиотека на Rust для подбора и проверки продольной арматуры железобетонных плит и стен по прочности и трещиностойкости. Методы Вуда и Капра–Мори, нелинейная деформационная модель и многорядное армирование."
 repository = "https://github.com/NikitaTsybin/rconcrete-rc-shell"
 publish = false
 
