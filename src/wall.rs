@@ -35,7 +35,6 @@ struct Bend {
 // Copy one display per combination, never the mesh. Reuse that storage
 // across trial areas, always amplifying immutable first-order moments.
 struct Section {
-    group: Group,
     combined: Vec<Combined>,
     bends: Vec<Bend>,
     factor: f64,
@@ -53,8 +52,6 @@ impl Section {
             return Err("Некорректная высота или расчётная длина стены".into());
         }
         let i = g.displays[0];
-        let mut group = g.clone();
-        group.displays = vec![0];
         let mut bends = vec![];
         let mut combined = Vec::with_capacity(raw.len());
         for (ci, c) in raw.iter().enumerate() {
@@ -104,7 +101,6 @@ impl Section {
             });
         }
         Ok(Self {
-            group,
             combined,
             bends,
             ds_ref: KS_ES * (g.h / 1000.).powi(3) / 12.,
@@ -156,96 +152,6 @@ impl Section {
         }
         Ok(())
     }
-    fn check(&mut self, a: Areas, cancel: &AtomicBool, cell: &mut Cell) -> Result<bool, String> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Отменено".into());
-        }
-        if self.update(steel(&self.group, a), |_| {}).is_err() {
-            return Ok(false);
-        }
-        if let Some(f) = section::fixed_strength(&self.group, &self.combined, a, cancel)? {
-            cell.governing_strength = f.combination;
-            cell.governing_angle = Some(f.angle_rad);
-            return Ok(false);
-        }
-        Ok(true)
-    }
-    fn size(
-        &mut self,
-        models: &Models,
-        cancel: &AtomicBool,
-        cell: &mut Cell,
-    ) -> Result<(), String> {
-        let g = &self.group;
-        let min = ((g.settings.minimum_percent * g.h / 10.).max(0.5) * 100.).ceil() / 100.;
-        let max = g.settings.maximum_area(g.h);
-        if min > max {
-            return Err("Минимальная площадь превышает допустимую".into());
-        }
-        if self.check([min; 4], cancel, cell)? {
-            // Keep directional labels even when the minimum already suffices.
-            let mut peak = -1.;
-            for angle in adaptive_angles(&self.group, &self.combined) {
-                for c in &self.combined {
-                    for (f, _) in c.strength(0) {
-                        let [n, m] = f.angle(angle);
-                        let demand = n.abs() + m.abs() * 6000. / self.group.h;
-                        if demand >= peak {
-                            peak = demand;
-                            cell.governing_strength = c.id;
-                            cell.governing_angle = Some(angle);
-                        }
-                    }
-                }
-            }
-            cell.areas = [min; 4];
-            return Ok(());
-        }
-        // A bounded seed even if concrete alone is unstable. Eta <= 2
-        // is only a target for this proposal. Never clamp a checked moment.
-        let target = self
-            .bends
-            .iter()
-            .map(|b| (2. * b.n / self.factor - b.db) / (1. - b.db / self.ds_ref))
-            .fold(steel(&self.group, [min; 4]), f64::max);
-        let cap = steel(&self.group, [max; 4]);
-        self.update(target.min(cap), |_| {})?;
-        let p = design_cell_core(models, &self.group, &self.combined, cancel, 0, cell.clone());
-        let mut base = if p.diagnostic.is_empty() {
-            p.areas
-        } else {
-            [max; 4]
-        };
-        let mut growth = 0;
-        while !self.check(base, cancel, cell)? {
-            if base == [max; 4] {
-                self.update(cap, |_| {})?;
-                return Err(format!("НДМ: прочность стены не подтверждена в сочетании {} при пределе {max} см²/м на слой",cell.governing_strength));
-            }
-            growth += 1;
-            base = if growth >= 18 {
-                [max; 4]
-            } else {
-                base.map(|x| ((x * 1.15 * 100.).ceil() / 100.).min(max))
-            };
-        }
-        cell.areas = base;
-        let (mut lo, mut hi) = (0., 1.);
-        for _ in 0..16 {
-            if base.iter().all(|x| (x - min) * (hi - lo) <= 0.01) {
-                break;
-            }
-            let mid = (lo + hi) * 0.5;
-            let a = base.map(|x| (((min + (x - min) * mid) * 100.).ceil() / 100.).min(max));
-            if self.check(a, cancel, cell)? {
-                hi = mid;
-                cell.areas = a;
-            } else {
-                lo = mid;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn fixed(
@@ -273,49 +179,4 @@ fn fixed_ds(
     let mut effects = vec![];
     s.update(ds, |e| effects.push(e))?;
     Ok((s.combined, effects))
-}
-
-pub(super) fn design(
-    models: &Models,
-    g: &Group,
-    raw: &[Combined],
-    cancel: &AtomicBool,
-    stage: usize,
-    mut cell: Cell,
-) -> Cell {
-    let result = (|| -> Result<(), String> {
-        let mut s = Section::new(g, raw)?;
-        if stage == 0 {
-            s.size(models, cancel, &mut cell)?;
-            cell.verified = true;
-            return Ok(());
-        }
-        let before = cell.areas;
-        s.update(steel(g, before), |_| {})?;
-        cell = design_cell(models, &s.group, &s.combined, cancel, stage, cell.clone());
-        if !cell.diagnostic.is_empty() || before == cell.areas {
-            return Ok(());
-        }
-        // The standard crack loop checks ULS at its starting moments.
-        // Rebuild the directions and both checks for the actual final layout.
-        let final_areas = cell.areas;
-        if !s.check(final_areas, cancel, &mut cell)? {
-            return Err("После добора арматуры не подтверждена прочность стены".into());
-        }
-        let (report, worst) = service_pass(models, &s.group, &s.combined, cell.areas, cancel)?;
-        if worst.is_some() {
-            return Err("После уточнения жёсткости не подтверждено раскрытие трещин".into());
-        }
-        cell.crack_short = report.crack_short;
-        cell.crack_long = report.crack_long;
-        cell.crack_ratio = report.crack_ratio;
-        cell.governing_crack = report.governing_crack;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        cell.verified = false;
-        cell.service_verified = false;
-        cell.diagnostic = e;
-    }
-    cell
 }

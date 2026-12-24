@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn forward_matches_original_python_notebook_exact_integrals() {
         let rows: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/ndm/ndm_reference.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/data/ndm_reference.json")).unwrap();
         for row in rows.as_array().unwrap() {
             let v = |i: usize| row["section"][i].as_f64().unwrap();
             let section = Section {
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn crack_boundary_and_layer_stress_match_original_notebook_and_mirror() {
         let rows: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/ndm/crack_reference.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/data/crack_reference.json")).unwrap();
         for row in rows.as_array().unwrap() {
             let v = |i: usize| row["row"][i].as_f64().unwrap();
             let section = Section {

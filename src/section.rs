@@ -154,40 +154,11 @@ impl Shell {
         self.design_with_method(demands, DesignMethod::default())
     }
 
-    /// Verify a fixed reinforcement layout by NDM with no ML, sizing or rounding.
+    /// Verify a fixed reinforcement layout by NDM without sizing or rounding.
     /// Areas must be strictly positive, in cm²/m, ordered bottom X, top X, bottom Y, top Y.
     pub fn check(&self, demands: &[Demand], areas: [f64; 4]) -> Result<Verification, String> {
         self.check_rows(demands, &self.single_rows(areas))
     }
-}
-
-// Shared cold check for a single section with local display index zero.
-pub(super) fn fixed_strength(
-    group: &Group,
-    combined: &[Combined],
-    areas: [f64; 4],
-    cancel: &AtomicBool,
-) -> Result<Option<Direction>, String> {
-    let mut actions = Vec::new();
-    for c in combined {
-        if let Some(error) = c.wall_errors.get(&0) {
-            return Err(format!("Сочетание {} · {error}", c.id));
-        }
-        actions.extend(c.strength(0).map(|(f, rb)| (c.id, f, rb)));
-    }
-    let mut checks = Vec::new();
-    for angle in adaptive_angles(group, combined) {
-        checks.extend(
-            actions
-                .iter()
-                .map(|&(id, f, rb)| (angle, f.angle(angle), id, rb)),
-        );
-    }
-
-    let mut seeds = vec![None; checks.len()];
-    let strength_failure = strength_pass(group, &checks, actions.len(), areas, &mut seeds, cancel)?;
-
-    Ok(strength_failure)
 }
 
 impl Input {
