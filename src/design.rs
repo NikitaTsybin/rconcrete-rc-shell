@@ -105,14 +105,65 @@ impl Plan<'_> {
         {
             // Repeat without screening. In this path each accepted ULS trial
             // must also pass the full angle grid, including the missed peak.
-            return self.shell.initial_strength(
+            let mut best = self.shell.initial_strength(
                 &self.uls,
                 self.limits,
                 self.background,
                 self.method,
-            );
+            )?;
+            self.repair_direction(totals(&rows), &mut best);
+            return Ok(best);
         }
         Ok(rows)
+    }
+
+    // Keep an inexpensive near-miss. Try the smallest extra area in each
+    // free group, always checking the actual layout and all final angles.
+    fn repair_direction(&self, seed: [f64; 4], best: &mut RowLayout) {
+        let valid = |a| {
+            let r = self.make(a)?;
+            (self.accepts(&r).ok()?
+                && self
+                    .shell
+                    .integer_strength_failure(&self.uls, &r)
+                    .ok()?
+                    .is_none())
+            .then_some(r)
+        };
+        for i in 0..4 {
+            let budget = sum(best) - seed.iter().sum::<f64>();
+            let max = self.limits[i]
+                .iter()
+                .map(|b| b.area_cm2)
+                .sum::<f64>()
+                .min(self.shell.settings.maximum_area(self.shell.thickness_mm));
+            let start = (100. * seed[i] + 1e-8).floor() as u32;
+            let cap = ((seed[i] + budget - 1e-8).min(max) * 100.).floor() as u32;
+            if cap <= start {
+                continue;
+            }
+            let test = |units: u32| {
+                let mut a = seed;
+                a[i] = units as f64 / 100.;
+                valid(a)
+            };
+            let (mut lo, mut hi) = (start, cap);
+            let Some(mut found) = test(hi) else {
+                continue;
+            };
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if let Some(v) = test(mid) {
+                    hi = mid;
+                    found = v;
+                } else {
+                    lo = mid;
+                }
+            }
+            if sum(&found) < sum(best) - 1e-8 {
+                *best = found;
+            }
+        }
     }
 
     fn propose_strength(&self) -> Result<RowLayout, String> {
@@ -175,6 +226,38 @@ impl Plan<'_> {
         Ok(rows)
     }
     fn service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
+        let (rows, v) = self.greedy_service(base)?;
+        let added = totals(&rows)
+            .into_iter()
+            .zip(totals(base))
+            .filter(|(after, before)| after - before > 1e-8)
+            .count();
+        // Revisit competing allocations only when several groups grew.
+        if added < 2 {
+            return Ok((rows, v));
+        }
+        let alternative = v
+            .cracks
+            .as_ref()
+            .ok()
+            .and_then(|c| c.critical)
+            .and_then(|k| {
+                self.shell
+                    .face_topup(&self.sls, self.limits, self.background, base, &rows, k)
+            });
+        if let Some((p, report)) = alternative {
+            if sum(&p) < sum(&rows) - 1e-8
+                && Self::above(base, &p)
+                && self.accepts(&p).unwrap_or(false)
+                && (!matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
+                    || matches!(self.shell.integer_strength_failure(&self.uls, &p), Ok(None)))
+            {
+                return Ok((p, report));
+            }
+        }
+        Ok((rows, v))
+    }
+    fn greedy_service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
         let check = |rows: &RowLayout| {
             self.shell
                 .check_rows(&self.sls, rows)
@@ -421,5 +504,103 @@ impl Shell {
             governing_angle,
             governing_crack: c.critical.map_or(0, |v| v.combination),
         })
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    #[test]
+    fn repair_keeps_three_groups_at_their_seed() {
+        let shell = Shell::plate(300., Settings::default());
+        let limits = shell.single_rows([f64::INFINITY; 4]);
+        let d = Demand {
+            id: 1,
+            design: Forces {
+                n: [0.; 3],
+                m: [130., 0., 0.],
+            },
+            design_long: Forces::default(),
+            normative: Forces::default(),
+            normative_long: Forces::default(),
+        };
+        let plan = shell
+            .make_plan(&[d], &limits, [None; 4], DesignMethod::Combined)
+            .unwrap();
+        let mut best = shell.single_rows([20., 6., 6., 6.]);
+        let seed = [6.; 4];
+        assert!(shell
+            .integer_strength_failure(&[d], &shell.single_rows(seed))
+            .unwrap()
+            .is_some());
+        plan.repair_direction(seed, &mut best);
+        assert_eq!(totals(&best)[1..], [6.; 3]);
+        assert!(totals(&best)[0] > 6. && totals(&best)[0] < 20.);
+        assert!(plan.accepts(&best).unwrap());
+        assert!(shell
+            .integer_strength_failure(&[d], &best)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn moving_oblique_peak_can_be_covered_on_one_face() {
+        let shell = Shell::plate(
+            300.,
+            Settings {
+                concrete: 5,
+                steel: 0,
+                minimum_percent: 0.1,
+                diameter_mm: 28.,
+                ..Default::default()
+            },
+        );
+        let d = Demand {
+            id: 1,
+            design: Forces::default(),
+            design_long: Forces::default(),
+            normative: Forces {
+                n: [1115.9, -165.9, -151.9],
+                m: [-41.66, -146.06, -11.94],
+            },
+            normative_long: Forces {
+                n: [1031.55, -153.67, -139.32],
+                m: [-38.42, -134.65, -11.12],
+            },
+        };
+        let row = |cover_mm, area_cm2, d| BarRow {
+            cover_mm,
+            area_cm2,
+            diameter_mm: Some(d),
+        };
+        let limits = std::array::from_fn(|i| {
+            if i < 2 {
+                vec![row(48., 20.106, 16.), row(98., f64::INFINITY, 28.)]
+            } else {
+                vec![row(70., f64::INFINITY, 28.)]
+            }
+        });
+        let plan = shell
+            .make_plan(&[d], &limits, [None; 4], DesignMethod::Combined)
+            .unwrap();
+        let base = plan.make([11.68, 22.30, 3., 18.67]).unwrap();
+        let first = plan.make([34., 25., 6., 22.]).unwrap();
+        let v = shell.check_rows(&[d], &base).unwrap();
+        assert!(!v.passed());
+        let k = shell
+            .check_rows(&[d], &first)
+            .unwrap()
+            .cracks
+            .unwrap()
+            .critical
+            .unwrap();
+        let (p, v) = shell
+            .face_topup(&[d], &limits, [None; 4], &base, &first, k)
+            .unwrap();
+        assert!(v.passed());
+        assert_eq!(p[0], base[0]);
+        assert_eq!(p[2], base[2]);
+        assert!(Plan::above(&base, &p) && sum(&p) < sum(&first));
     }
 }

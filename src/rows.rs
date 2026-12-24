@@ -1,6 +1,7 @@
 //! Row-aware sizing and fixed-layout checks on a metre strip.
 use super::*;
 mod angular;
+mod face;
 pub(crate) use angular::with_crack_cache;
 mod study;
 mod wood;
