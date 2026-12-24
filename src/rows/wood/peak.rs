@@ -1,5 +1,15 @@
 //! Per-action peaks ranked by strain.
 impl Shell {
+    pub(crate) fn refined_strength_failure(
+        &self,
+        demands: &[Demand],
+        rows: &RowLayout,
+    ) -> Result<Option<Direction>, String> {
+        let (g, raw) = prepare(self, rows, demands)?;
+        let (cases, _) = actions(&g, &raw, rows)?;
+        Ok(confirm(&g, &cases, rows))
+    }
+
     /// Integer angles and principal directions, including both wall eccentricities.
     pub fn integer_strength_failure(
         &self,
@@ -13,6 +23,62 @@ impl Shell {
     }
 }
 use super::*;
+
+// Verify the principal directions and the full degree grid first. A narrow
+// failure may lie strictly between two valid integer angles. Refine both
+// sides of every local strain peak, independently for each load state.
+pub(in crate::rows) fn confirm(
+    g: &Group,
+    cases: &[Combined],
+    rows: &RowLayout,
+) -> Option<Direction> {
+    if let Some(f) = strength(g, cases, rows, &[]) {
+        return Some(f);
+    }
+    let mut grid = SearchGrid {
+        g,
+        rows,
+        strips: (0..180).map(|_| None).collect(),
+    };
+    for (id, f, rb) in nonzero_strength(cases) {
+        let state = State { id, f, rb };
+        let at = |deg: f64| Direction {
+            combination: id,
+            angle_rad: deg.to_radians(),
+        };
+        let mut rank = [0.; 180];
+        for (j, score) in rank.iter_mut().enumerate() {
+            match grid.probe(state, j, true) {
+                Err(_) => return Some(at(j as f64)),
+                Ok(v) => *score = v.unwrap_or(f64::INFINITY),
+            }
+        }
+        for j in 0..180 {
+            let (left, center, right) = (rank[(j + 179) % 180], rank[j], rank[(j + 1) % 180]);
+            if center.is_finite()
+                && (center < left || center < right || (center == left && center == right))
+            {
+                continue;
+            }
+            for step in -9..=9 {
+                if step == 0 {
+                    continue;
+                }
+                let dir = at((j as f64 + step as f64 / 10.).rem_euclid(180.));
+                let strip = StripRows::new(rows, g.h, dir.angle_rad, g.settings.diameter_mm);
+                let mut sec = strip.section(g, false);
+                sec.rb *= rb;
+                if sec
+                    .row_equilibrium(f.angle(dir.angle_rad), &strip.bars, false, None)
+                    .is_none()
+                {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
 
 fn peaks(v: &[f64; 180]) -> Vec<usize> {
     (0..180)
@@ -183,6 +249,38 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_verification_checks_between_valid_integer_angles() {
+        let s = Shell::plate(
+            1100.,
+            Settings {
+                concrete: 5,
+                steel: 0,
+                asbx: 56.,
+                astx: 72.,
+                asby: 88.,
+                asty: 44.,
+                ..Default::default()
+            },
+        );
+        let b = 4. * std::f64::consts::PI;
+        let bars = s.single_rows([13.35, b, 28.38, b]);
+        let d = [Demand {
+            id: 17,
+            design: Forces {
+                n: [669.342108, 849.954123, -83.087136],
+                m: [160.456407, 681.552368, -53.264819],
+            },
+            design_long: Forces::default(),
+            normative: Forces::default(),
+            normative_long: Forces::default(),
+        }];
+        assert!(s.integer_strength_failure(&d, &bars).unwrap().is_none());
+        let hit = s.check_rows(&d, &bars).unwrap().strength_failure.unwrap();
+        assert_eq!(hit.combination, 17);
+        assert!((134.0..135.0).contains(&hit.angle_rad.to_degrees()));
+    }
+
     #[test]
     fn compression_limit_matches_ndm_for_both_sides() {
         let sec = ndm::Section {

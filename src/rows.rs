@@ -434,7 +434,7 @@ impl Shell {
         let (g, raw) = prepare(self, rows, demands)?;
         let (cases, wall_effects) = actions(&g, &raw, rows)?;
         let angles = if confirm {
-            (0..180).map(|a| (a as f64).to_radians()).collect()
+            Vec::new()
         } else {
             adaptive_angles(&g, &cases)
         };
@@ -447,7 +447,11 @@ impl Shell {
         Ok(Verification {
             areas,
             within_area_limits: areas.iter().all(|a| *a >= min - 1e-10 && *a <= max + 1e-10),
-            strength_failure: strength(&g, &cases, rows, &angles),
+            strength_failure: if confirm {
+                wood::confirm_strength(&g, &cases, rows)
+            } else {
+                strength(&g, &cases, rows, &angles)
+            },
             cracks: if confirm {
                 angular::confirm_widths(&g, &cases, rows, law)
             } else {
@@ -460,7 +464,9 @@ impl Shell {
 
 // Hundredths of cm²/m. An inner row only opens when the previous one is full.
 type Units = [u32; 4];
-fn units(area: f64) -> u32 {
+// One rounding step for each of the four face/direction groups.
+pub(crate) const ROUNDING_WINDOW: f64 = 4. * 0.01;
+pub(crate) fn units(area: f64) -> u32 {
     (area * 100. + 1e-8).floor() as u32
 }
 #[cfg(test)]

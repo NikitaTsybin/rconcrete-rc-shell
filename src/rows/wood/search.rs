@@ -247,7 +247,7 @@ fn attempt(
     let base = areas(&make(seed));
     let lo = areas(&make(lower));
     let floor = lo;
-    if total(base) - total(lo) < 0.04 {
+    if total(base) - total(lo) < ROUNDING_WINDOW {
         return seed;
     }
     let hi = std::array::from_fn(|j| (cap[j] as f64 / 100.).min(total(base) - total(lo) + lo[j]));
@@ -343,7 +343,7 @@ fn attempt(
         if passed {
             cost = total(q);
             best = candidate;
-            if cost - total(goal) < 0.04 || iter >= 3 {
+            if cost - total(goal) < ROUNDING_WINDOW || iter >= 3 {
                 break;
             }
         }

@@ -96,11 +96,11 @@ impl Plan<'_> {
         Some(proposal)
     }
     fn strength(&self) -> Result<RowLayout, String> {
-        let rows = self.propose_strength()?;
+        let mut rows = self.propose_strength()?;
         if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
             && self
                 .shell
-                .integer_strength_failure(&self.uls, &rows)?
+                .refined_strength_failure(&self.uls, &rows)?
                 .is_some()
         {
             // Repeat without screening. In this path each accepted ULS trial
@@ -112,9 +112,98 @@ impl Plan<'_> {
                 self.method,
             )?;
             self.repair_direction(totals(&rows), &mut best);
-            return Ok(best);
+            rows = best;
+        }
+        if self.method == DesignMethod::Combined && self.background.iter().any(Option::is_some) {
+            self.finish_rounding(&mut rows);
         }
         Ok(rows)
+    }
+
+    fn confirmed(&self, rows: &RowLayout) -> bool {
+        self.accepts(rows).unwrap_or(false)
+            && matches!(
+                self.shell.refined_strength_failure(&self.uls, rows),
+                Ok(None)
+            )
+    }
+
+    // The true area of a background mesh lies between hundredths. A transfer
+    // of one unit can therefore save less than 0.01 and remove a whole group
+    // of supplementary bars. Compare actual areas after allocating the rows.
+    fn finish_rounding(&self, best: &mut RowLayout) {
+        use crate::rows::{units, ROUNDING_WINDOW};
+        let min = (self.shell.thickness_mm * self.shell.settings.minimum_percent * 10. - 1e-8)
+            .ceil()
+            / 100.;
+        let floor = self
+            .background
+            .map(|bg| bg.map_or(min, |b| min.max(b.area_cm2)));
+        let cost = sum(best);
+        let excess = cost - floor.iter().sum::<f64>();
+        if excess <= 1e-8 {
+            return;
+        }
+        if excess < ROUNDING_WINDOW {
+            // Exhaust the small region skipped by the continuous optimizer.
+            let mut candidates = vec![floor];
+            for i in 0..4 {
+                let first = units(floor[i]);
+                let last = units(floor[i] + excess);
+                for j in 0..candidates.len() {
+                    let mut a = candidates[j];
+                    for n in first + 1..=last {
+                        a[i] = n as f64 / 100.;
+                        if a.iter().sum::<f64>() >= cost - 1e-8 {
+                            break;
+                        }
+                        candidates.push(a);
+                    }
+                }
+            }
+            let mut layouts: Vec<_> = candidates
+                .into_iter()
+                .filter_map(|a| self.make(a))
+                .filter(|r| sum(r) < cost - 1e-8)
+                .collect();
+            layouts.sort_by(|x, y| sum(x).total_cmp(&sum(y)));
+            if let Some(found) = layouts.into_iter().find(|r| self.confirmed(r)) {
+                *best = found;
+            }
+            return;
+        }
+        // Joint steps round several free groups upwards together. Try
+        // removing that slack one group at a time, retaining all checks.
+        let mut areas = totals(best);
+        for i in 0..4 {
+            let mut lo = units(floor[i]);
+            let hi = units(areas[i]);
+            if hi <= lo {
+                continue;
+            }
+            let trial = |n: u32| {
+                let mut a = areas;
+                a[i] = n as f64 / 100.;
+                self.make(a).filter(|r| self.confirmed(r))
+            };
+            let mut high = hi - 1;
+            let Some(mut found) = trial(high) else {
+                continue;
+            };
+            while lo < high {
+                let mid = lo + (high - lo) / 2;
+                if let Some(r) = trial(mid) {
+                    found = r;
+                    high = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if sum(&found) < sum(best) - 1e-8 {
+                *best = found;
+                areas = totals(best);
+            }
+        }
     }
 
     // Keep an inexpensive near-miss. Try the smallest extra area in each
@@ -122,13 +211,7 @@ impl Plan<'_> {
     fn repair_direction(&self, seed: [f64; 4], best: &mut RowLayout) {
         let valid = |a| {
             let r = self.make(a)?;
-            (self.accepts(&r).ok()?
-                && self
-                    .shell
-                    .integer_strength_failure(&self.uls, &r)
-                    .ok()?
-                    .is_none())
-            .then_some(r)
+            self.confirmed(&r).then_some(r)
         };
         for i in 0..4 {
             let budget = sum(best) - seed.iter().sum::<f64>();
@@ -250,7 +333,7 @@ impl Plan<'_> {
                 && Self::above(base, &p)
                 && self.accepts(&p).unwrap_or(false)
                 && (!matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
-                    || matches!(self.shell.integer_strength_failure(&self.uls, &p), Ok(None)))
+                    || matches!(self.shell.refined_strength_failure(&self.uls, &p), Ok(None)))
             {
                 return Ok((p, report));
             }
@@ -418,9 +501,9 @@ impl Plan<'_> {
         }
         if rows != strength && matches!(plan.method, DesignMethod::Angular | DesignMethod::Combined)
         {
-            if let Some(f) = self.shell.integer_strength_failure(&plan.uls, &rows)? {
+            if let Some(f) = self.shell.refined_strength_failure(&plan.uls, &rows)? {
                 return Err(format!(
-                    "Не подтверждена прочность · сочетание {} · {:.0}°",
+                    "Не подтверждена прочность · сочетание {} · {:.2}°",
                     f.combination,
                     f.angle_rad.to_degrees()
                 ));
@@ -510,6 +593,71 @@ impl Shell {
 #[cfg(test)]
 mod repair_tests {
     use super::*;
+
+    #[test]
+    fn fractional_background_and_joint_rounding() {
+        let b = 4. * std::f64::consts::PI;
+        let shell = Shell::plate(
+            1100.,
+            Settings {
+                concrete: 5,
+                steel: 0,
+                minimum_percent: 1256. / 11000.,
+                asbx: 56.,
+                astx: 72.,
+                asby: 88.,
+                asty: 44.,
+                ..Default::default()
+            },
+        );
+        let bg = [Some(Background {
+            area_cm2: b,
+            diameter_mm: 20.,
+        }); 4];
+        let mut limits = shell.single_rows([75.; 4]);
+        for (i, g) in limits.iter_mut().enumerate() {
+            g[0].diameter_mm = Some(if i % 2 == 0 { 32. } else { 28. });
+        }
+        let plan_for = |design| {
+            shell
+                .make_plan(
+                    &[Demand {
+                        id: 1,
+                        design,
+                        design_long: Forces::default(),
+                        normative: Forces::default(),
+                        normative_long: Forces::default(),
+                    }],
+                    &limits,
+                    bg,
+                    DesignMethod::Combined,
+                )
+                .unwrap()
+        };
+        let plan = plan_for(Forces {
+            n: [-409.5404, 55.5795, 149.3504],
+            m: [207.6852, 395.0805, -335.8778],
+        });
+        let mut first = plan.make([12.58, b, 12.58, b]).unwrap();
+        assert!(plan.confirmed(&first));
+        assert!(!plan.confirmed(&plan.make([b; 4]).unwrap()));
+        plan.finish_rounding(&mut first);
+        assert_eq!(totals(&first), [b, b, 12.59, b]);
+        assert_eq!(first[0][0].diameter_mm, Some(20.));
+        assert_eq!(first[2][0].diameter_mm, Some(32.));
+        assert!(plan.confirmed(&first));
+
+        let plan = plan_for(Forces {
+            n: [358.1173, 1343.3443, -445.4837],
+            m: [-58.7144, 384.2147, 103.0777],
+        });
+        let mut second = plan.make([b, 13.70, 28.01, b]).unwrap();
+        assert!(!plan.confirmed(&plan.make([b, 13.69, 28.01, b]).unwrap()));
+        plan.finish_rounding(&mut second);
+        assert_eq!(totals(&second)[1], 13.70);
+        assert!(totals(&second)[2] < 28.01);
+        assert!(plan.confirmed(&second));
+    }
 
     #[test]
     fn repair_keeps_three_groups_at_their_seed() {

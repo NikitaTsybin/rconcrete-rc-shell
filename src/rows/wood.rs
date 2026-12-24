@@ -1,6 +1,7 @@
 //! Wood–Armer and angular checks of projected rows.
 use super::*;
 mod peak;
+pub(super) use peak::confirm as confirm_strength;
 mod search;
 pub(crate) use peak::governing;
 
@@ -509,16 +510,12 @@ impl Shell {
                     Vec::new()
                 },
             };
-            let grid: Vec<f64> = if angles && !crate::table::screening() {
-                (0..180).map(|a| (a as f64).to_radians()).collect()
-            } else {
-                Vec::new()
-            };
+            let confirm = angles && !crate::table::screening();
             optimize([lower; 4], cap, start, |q, full| {
                 let rows = make(q);
                 if g.wall.is_none() {
                     return checks.test(&rows, full)
-                        && (!full || grid.is_empty() || strength(&g, &c, &rows, &grid).is_none());
+                        && (!full || !confirm || confirm_strength(&g, &c, &rows).is_none());
                 }
                 let Ok((cases, _)) = actions(&g, &c, &rows) else {
                     return false;
@@ -536,7 +533,7 @@ impl Shell {
                     maxima: std::mem::take(&mut checks.maxima),
                 };
                 let ok = current.test(&rows, full)
-                    && (!full || grid.is_empty() || strength(&g, &cases, &rows, &grid).is_none());
+                    && (!full || !confirm || confirm_strength(&g, &cases, &rows).is_none());
                 checks.active = current.active;
                 checks.maxima = current.maxima;
                 ok
