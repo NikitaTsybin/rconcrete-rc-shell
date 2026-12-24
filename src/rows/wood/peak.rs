@@ -1,5 +1,15 @@
 //! Per-action peaks ranked by strain.
 impl Shell {
+    pub(crate) fn refined_strength_failure(
+        &self,
+        demands: &[Demand],
+        rows: &RowLayout,
+    ) -> Result<Option<Direction>, String> {
+        let (g, raw) = prepare(self, rows, demands)?;
+        let (cases, _) = actions(&g, &raw, rows)?;
+        Ok(confirm(&g, &cases, rows))
+    }
+
     /// Integer angles and principal directions, including both wall eccentricities.
     pub fn integer_strength_failure(
         &self,

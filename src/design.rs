@@ -116,6 +116,14 @@ impl Plan<'_> {
         Some(proposal)
     }
     fn strength(&self) -> Result<RowLayout, String> {
+        let rows = self.adaptive_strength()?;
+        if self.method == DesignMethod::Combined {
+            return self.guard(rows, None).map(|p| p.0);
+        }
+        Ok(rows)
+    }
+
+    fn adaptive_strength(&self) -> Result<RowLayout, String> {
         let mut rows = self.propose_strength()?;
         if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
             && self.angular_result(&rows)?.is_some()
@@ -775,13 +783,107 @@ impl Shell {
     }
 }
 impl Plan<'_> {
+    // Проверка до добора и после любого изменения рядов. На втором этапе
+    // при изменении площади заново проверяем раскрытие и возвращаем новый отчёт.
+    fn guard(
+        &self,
+        seed: RowLayout,
+        service: Option<Verification>,
+    ) -> Result<(RowLayout, Option<Verification>), String> {
+        if self.accepts(&seed)?
+            && self.angular_result(&seed)?.is_none()
+            && self
+                .shell
+                .refined_strength_failure(&self.uls, &seed)?
+                .is_none()
+        {
+            return Ok((seed, service));
+        }
+        self.supplement_strength(&seed, service.is_some())
+            .ok_or_else(|| {
+                "Не найдена раскладка после итоговой проверки Вуда K и Капра–Мори".into()
+            })
+    }
+
+    fn supplement_strength(
+        &self,
+        seed: &RowLayout,
+        service: bool,
+    ) -> Option<(RowLayout, Option<Verification>)> {
+        let start = totals(seed).map(rows::units);
+        let free: [u32; 4] = std::array::from_fn(|i| self.group_cap(i).saturating_sub(start[i]));
+        let mut best: Option<(RowLayout, Option<Verification>)> = None;
+        // Перебираем отдельные группы и совместный рост. Исчерпанные
+        // группы остаются на пределе, включая дробный фон.
+        for mask in [1u8, 2, 4, 8, 15] {
+            let delta: [u32; 4] =
+                std::array::from_fn(|i| if mask & (1 << i) != 0 { free[i] } else { 0 });
+            // Предельная добавка к каждой группе за один поиск — 20,48 см²/м.
+            let cap = delta.iter().copied().max()?.min(2048);
+            if cap == 0 || (mask == 15 && delta.iter().filter(|v| **v > 0).count() < 2) {
+                continue;
+            }
+            let trial = |step: u32| {
+                let q = std::array::from_fn(|i| (start[i] + step.min(delta[i])) as f64 / 100.);
+                let r = self.make(q)?;
+                if !Self::above(seed, &r)
+                    || !self.confirmed(&r)
+                    || self
+                        .shell
+                        .refined_strength_failure(&self.uls, &r)
+                        .ok()?
+                        .is_some()
+                {
+                    return None;
+                }
+                let report = if service {
+                    Some(
+                        self.shell
+                            .check_rows(&self.sls, &r)
+                            .ok()
+                            .filter(Verification::passed)?,
+                    )
+                } else {
+                    None
+                };
+                Some((r, report))
+            };
+            let mut l = 0;
+            let mut h = 1;
+            loop {
+                if let Some(mut found) = trial(h) {
+                    while h - l > 1 {
+                        let mid = (h + l) / 2;
+                        if let Some(q) = trial(mid) {
+                            found = q;
+                            h = mid;
+                        } else {
+                            l = mid;
+                        }
+                    }
+                    if best.as_ref().is_none_or(|b| sum(&found.0) < sum(&b.0)) {
+                        best = Some(found);
+                    }
+                    break;
+                }
+                if h == cap {
+                    break;
+                }
+                l = h;
+                h = (h * 2).min(cap);
+            }
+        }
+        best
+    }
+
     fn finish(&self, previous: Option<RowLayout>) -> Result<RowDesign, String> {
         let plan = self;
         let strength = match previous {
+            Some(rows) if plan.method == DesignMethod::Combined => plan.guard(rows, None)?.0,
             Some(rows) => rows,
             None => plan.strength()?,
         };
-        let (rows, mut verification) = with_crack_cache(|| {
+        let (rows, verification) = with_crack_cache(|| {
             let (rows, v) = plan.service(&strength)?;
             for q in plan.equal_candidates(&rows) {
                 if Self::above(&strength, &q) && plan.confirmed(&q) {
@@ -796,11 +898,18 @@ impl Plan<'_> {
         })
         .0?;
         Shell::require_strength_rows(&strength, &rows)?;
-        if !plan.accepts(&rows)? {
+        let (rows, mut verification) = if plan.method == DesignMethod::Combined && rows != strength
+        {
+            let (r, report) = self.guard(rows, Some(verification))?;
+            Shell::require_strength_rows(&strength, &r)?;
+            (r, report.ok_or("Нет отчёта после итоговой проверки")?)
+        } else {
+            (rows, verification)
+        };
+        if plan.method != DesignMethod::Combined && !plan.accepts(&rows)? {
             return Err("Итоговая проверка прочности не пройдена".into());
         }
-        if rows != strength && matches!(plan.method, DesignMethod::Angular | DesignMethod::Combined)
-        {
+        if rows != strength && plan.method == DesignMethod::Angular {
             if let Some(f) = self.angular_result(&rows)? {
                 return Err(format!(
                     "Не подтверждена прочность · сочетание {} · {:.2}°",
@@ -903,6 +1012,82 @@ impl Shell {
 #[cfg(test)]
 mod repair_tests {
     use super::*;
+
+    fn guard_case() -> Demand {
+        Demand {
+            id: 21,
+            design: Forces {
+                n: [0.; 3],
+                m: [130., 0., 0.],
+            },
+            design_long: Forces::default(),
+            normative: Forces {
+                n: [0.; 3],
+                m: [32., 0., 0.],
+            },
+            normative_long: Forces::default(),
+        }
+    }
+
+    #[test]
+    fn guard_recovers_on_a_second_physical_row() {
+        let s = Shell::plate(300., Settings::default());
+        let d = guard_case();
+        let mut limits = s.single_rows([6.; 4]);
+        limits[0].push(BarRow {
+            cover_mm: 80.,
+            area_cm2: 14.,
+            diameter_mm: None,
+        });
+        let p = s
+            .make_plan(&[d], &limits, [None; 4], DesignMethod::Combined)
+            .unwrap();
+        let seed = p.make([6.; 4]).unwrap();
+        assert!(s.refined_strength_failure(&p.uls, &seed).unwrap().is_some());
+        let result = p.finish(Some(seed.clone())).unwrap();
+        assert_eq!(result.strength[0][0], seed[0][0]);
+        assert_eq!(result.strength[0][1].cover_mm, 80.);
+        assert!(result.strength[0][1].area_cm2 > 0.);
+        assert_eq!(&result.strength[1..], &seed[1..]);
+        assert!(p.confirmed(&result.strength));
+        assert!(s.check_rows(&[d], &result.rows).unwrap().passed());
+        assert!(Plan::above(&result.strength, &result.rows));
+    }
+
+    #[test]
+    fn guard_rechecks_service_and_never_uses_an_old_report() {
+        let s = Shell::plate(300., Settings::default());
+        let d = guard_case();
+        let limits = s.single_rows([20., 6., 6., 6.]);
+        let p = s
+            .make_plan(&[d], &limits, [None; 4], DesignMethod::Combined)
+            .unwrap();
+        let seed = p.make([6.; 4]).unwrap();
+        let old = s.check_rows(&p.sls, &seed).unwrap();
+        let (r, report) = p.guard(seed.clone(), Some(old)).unwrap();
+        let report = report.unwrap();
+        assert!(Plan::above(&seed, &r) && report.passed());
+        assert_ne!(r, seed);
+        assert_eq!(report.areas, totals(&r));
+        let check = s.check_rows(&[d], &r).unwrap();
+        assert!(check.passed());
+        assert_eq!(
+            check.cracks.unwrap().crack_short,
+            report.cracks.unwrap().crack_short
+        );
+        let (same, _) = p.guard(r.clone(), None).unwrap();
+        assert_eq!(r, same);
+    }
+
+    #[test]
+    fn guard_refuses_exhausted_caps() {
+        let s = Shell::plate(300., Settings::default());
+        let limits = s.single_rows([6.; 4]);
+        let p = s
+            .make_plan(&[guard_case()], &limits, [None; 4], DesignMethod::Combined)
+            .unwrap();
+        assert!(p.finish(Some(limits.clone())).is_err());
+    }
 
     #[test]
     fn fractional_background_and_joint_rounding() {
