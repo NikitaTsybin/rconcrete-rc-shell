@@ -1,0 +1,419 @@
+//! Независимый подбор по совместному равновесию шести компонент.
+use super::*;
+use crate::Background;
+type Areas = [f64; 4];
+
+pub struct Design {
+    pub strength: RowLayout,
+    pub rows: RowLayout,
+    pub long_mm: f64,
+    pub short_mm: f64,
+    pub critical: Option<u64>,
+    pub iterations: usize,
+}
+struct Search<'a> {
+    shell: Shell,
+    demands: &'a [Demand],
+    limits: &'a RowLayout,
+    bg: [Option<Background>; 4],
+    min: Areas,
+    max: Areas,
+}
+fn zero(f: Load) -> bool {
+    f.n == [0.; 3] && f.m == [0.; 3]
+}
+
+impl Search<'_> {
+    fn layout(&self, a: Areas) -> RowLayout {
+        std::array::from_fn(|i| {
+            let mut left = a[i];
+            let mut rows = Vec::new();
+            for r in &self.limits[i] {
+                let area_cm2 = left.min(r.area_cm2);
+                if area_cm2 > 0. {
+                    let mut b = BarRow { area_cm2, ..*r };
+                    if let Some(bg) = self.bg[i].filter(|b| a[i] <= b.area_cm2 + 1e-10) {
+                        b.diameter_mm = Some(bg.diameter_mm)
+                    }
+                    rows.push(b);
+                }
+                left -= area_cm2;
+            }
+            rows
+        })
+    }
+    fn section(&self, a: Areas) -> Result<Section, String> {
+        Section::new(
+            &Shell {
+                second_order: true,
+                ..self.shell
+            },
+            &self.layout(a),
+        )
+    }
+    // Повторно используем только расчёт устойчивости стены из основной библиотеки.
+    // Вертикальная арматура на каждой грани должна располагаться в одном ряду.
+    fn corrected(&self, d: Demand, a: Areas) -> Result<[(Load, bool); 4], String> {
+        let mut out = [
+            (d.design, false),
+            (d.design_long, true),
+            (Load::default(), false),
+            (Load::default(), true),
+        ];
+        if self.shell.wall.is_some()
+            && !self.shell.second_order
+            && (d.design.n[1] < 0. || d.design_long.n[1] < 0.)
+        {
+            let s = self.shell.strip(d, a, std::f64::consts::FRAC_PI_2)?;
+            out[0].0.m[1] = s.design[1];
+            out[1].0.m[1] = s.design_long[1];
+            if let Some(v) = s.design_reverse {
+                out[2].0 = d.design;
+                out[2].0.m[1] = v[1];
+            }
+            if let Some(v) = s.design_long_reverse {
+                out[3].0 = d.design_long;
+                out[3].0.m[1] = v[1];
+            }
+        }
+        Ok(out)
+    }
+    fn check_strength(&self, a: Areas, indices: &[usize], fast: bool) -> Result<(), usize> {
+        let Ok(s) = self.section(a) else {
+            return Err(indices[0]);
+        };
+        for &i in indices {
+            let d = self.demands[i];
+            let Ok(loads) = self.corrected(d, a) else {
+                return Err(i);
+            };
+            for (f, long) in loads {
+                if zero(f) {
+                    continue;
+                }
+                let stage = if long {
+                    Stage::Sustained
+                } else {
+                    Stage::Design
+                };
+                let goal = s.target(f).unwrap();
+                let res = if fast {
+                    s.newton(goal, s.material(stage), [-0.005, -0.005, 0., 0., 0., 0.])
+                } else {
+                    s.solve(goal, stage, None)
+                };
+                if !res.is_some_and(|x| x.passed()) {
+                    return Err(i);
+                }
+            }
+        }
+        Ok(())
+    }
+    // Предиктор: продлеваем упругий участок арматуры, чтобы и за пределом
+    // текучести получить оценку дефицита по каждой группе. Если текучесть
+    // не достигнута, найденное решение точно соответствует исходным диаграммам.
+    fn predict(&self, a: Areas, idx: &[usize]) -> Result<(Areas, [Option<usize>; 4]), String> {
+        let s = self.section(a)?;
+        let mut next = a;
+        let mut ids = [None; 4];
+        for &i in idx {
+            let d = self.demands[i];
+            let cases = match self.corrected(d, a) {
+                Ok(v) => v,
+                Err(e) => {
+                    for j in 2..4 {
+                        next[j] = next[j].max(a[j] * 1.4);
+                        ids[j] = Some(i);
+                    }
+                    if next[2] > self.max[2] && next[3] > self.max[3] {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
+            for (f, long) in cases {
+                if zero(f) {
+                    continue;
+                }
+                let stage = if long {
+                    Stage::Sustained
+                } else {
+                    Stage::Design
+                };
+                let m = s.material(stage);
+                let e = Material {
+                    rs: 1e8,
+                    rsc: 1e8,
+                    ..m
+                };
+                let goal = s.target(f)?;
+                let trial = s
+                    .newton(goal, e, [-0.005, -0.005, 0., 0., 0., 0.])
+                    .or_else(|| s.newton(goal, e, s.steel_seed(goal)));
+                if trial.as_ref().is_some_and(|v| {
+                    v.passed()
+                        && s.rows.iter().all(|b| {
+                            let stress = b.strain(v.q) * 200.;
+                            stress >= -m.rsc && stress <= m.rs
+                        })
+                }) {
+                    continue;
+                }
+                // Задействование площадки текучести допустимо.
+                if trial
+                    .as_ref()
+                    .is_some_and(|v| s.newton(goal, m, v.q).is_some_and(|r| r.passed()))
+                {
+                    continue;
+                }
+                let mut inc = [1_f64; 4];
+                if let Some(v) = &trial {
+                    for b in &s.rows {
+                        let val = 200. * b.strain(v.q);
+                        let ratio = (val / m.rs).max(-val / m.rsc);
+                        if ratio > 1. {
+                            inc[b.group] = inc[b.group].max((ratio * 1.012).clamp(1.025, 5.));
+                        }
+                    }
+                }
+                if inc == [1.; 4] {
+                    if s.solve(goal, stage, None).is_some_and(|r| r.passed()) {
+                        continue;
+                    }
+                    inc = [1.20; 4];
+                }
+                for j in 0..4 {
+                    if a[j] * inc[j] > next[j] {
+                        next[j] = a[j] * inc[j];
+                        ids[j] = Some(i);
+                    }
+                }
+            }
+        }
+        Ok((next, ids))
+    }
+    fn adjust(&self, a: Areas, mut next: Areas) -> Result<Areas, String> {
+        for j in 0..4 {
+            next[j] = next[j].min(self.max[j]);
+        }
+        if next == a {
+            return Err("Исчерпан диапазон подбора".into());
+        }
+        Ok(next)
+    }
+    fn run(&self) -> Result<Design, String> {
+        let mut a = self.min;
+        let u: Vec<_> = (0..self.demands.len())
+            .filter(|&i| {
+                let d = self.demands[i];
+                !zero(d.design) || !zero(d.design_long)
+            })
+            .collect();
+        let mut active = Vec::new();
+        let mut iterations = 0;
+        for _ in 0..24 {
+            iterations += 1;
+            let (next, ids) = self.predict(a, &u)?;
+            if next == a {
+                break;
+            }
+            for i in ids.into_iter().flatten() {
+                if !active.contains(&i) {
+                    active.push(i);
+                }
+            }
+            a = self.adjust(a, next)?;
+        }
+        // Уточняем раскладку по определяющим сочетаниям. Проверяем всю
+        // огибающую после уменьшения. Новый нарушитель пополняет рабочий набор.
+        let mut best = a;
+        if !u.is_empty() {
+            if let Err(i) = self.check_strength(a, &u, false) {
+                return Err(format!(
+                    "ПС1: не подтверждено сочетание {}",
+                    self.demands[i].id
+                ));
+            }
+            for _ in 0..4 {
+                let mut trial = best;
+                for j in 0..4 {
+                    if trial[j] <= self.min[j] + 0.015 {
+                        continue;
+                    }
+                    let mut low = self.min[j];
+                    let mut high = trial[j];
+                    for step in 0..8 {
+                        let mut b = trial;
+                        b[j] = if step == 0 { low } else { (low + high) * 0.5 };
+                        if self.check_strength(b, &active, true).is_ok() {
+                            high = b[j];
+                        } else {
+                            low = b[j];
+                        }
+                        if high - low <= 0.015 {
+                            break;
+                        }
+                    }
+                    trial[j] = high;
+                }
+                if trial == best {
+                    break;
+                }
+                match self.check_strength(trial, &u, false) {
+                    Ok(()) => {
+                        best = trial;
+                        break;
+                    }
+                    Err(i) if !active.contains(&i) => active.push(i),
+                    Err(_) => break,
+                }
+            }
+        }
+        a = best;
+        let strength = self.layout(a);
+        for _ in 0..24 {
+            iterations += 1;
+            let s = self.section(a)?;
+            let mut next = a;
+            let mut long_mm = 0_f64;
+            let mut short_mm = 0_f64;
+            let mut ratio = 0.;
+            let mut critical = None;
+            for d in self.demands {
+                if zero(d.normative) && zero(d.normative_long) {
+                    continue;
+                }
+                let service = s.service(d.normative, d.normative_long);
+                let Ok(v) = service else {
+                    next = std::array::from_fn(|j| next[j].max(a[j] * 1.16));
+                    break;
+                };
+                long_mm = long_mm.max(v.long_mm);
+                short_mm = short_mm.max(v.short_mm);
+                if v.utilization > ratio {
+                    critical = Some(d.id);
+                    ratio = v.utilization;
+                }
+                if v.passed() {
+                    continue;
+                }
+                let mut raised = false;
+                for w in &v.rows {
+                    let j = w.row.group;
+                    let k = (w.long_mm / s.settings.acrcl).max(w.short_mm / s.settings.acrcsh);
+                    if k > 1. + 1e-8 {
+                        next[j] = next[j].max(a[j] * (1. + 0.90 * (k - 1.)).clamp(1.008, 2.));
+                        raised = true;
+                    }
+                }
+                if !raised {
+                    next = std::array::from_fn(|j| next[j].max(a[j] * 1.1));
+                }
+            }
+            if next != a {
+                a = self.adjust(a, next)?;
+                continue;
+            }
+            if let Some(i) = (a != best)
+                .then(|| self.check_strength(a, &u, false).err())
+                .flatten()
+            {
+                let (mut raise, _) = self.predict(a, &[i])?;
+                if raise == a {
+                    raise = a.map(|x| x * 1.05);
+                }
+                a = self.adjust(a, raise)?;
+                continue;
+            }
+            if !s.within_area_limits {
+                return Err("Нарушены ограничения площадей".into());
+            }
+            return Ok(Design {
+                strength,
+                rows: self.layout(a),
+                long_mm,
+                short_mm,
+                critical,
+                iterations,
+            });
+        }
+        Err("ПС2: не удалось подтвердить итоговую раскладку".into())
+    }
+}
+/// Подбор по шести усилиям. Порядок групп X−, X+, Y−, Y+.
+/// Для каждого ряда задайте вместимость в см²/м и отступ от своей грани.
+/// Ряды заполняются по порядку. Последняя вместимость может быть бесконечной.
+pub fn design(
+    shell: Shell,
+    demands: &[Demand],
+    limits: &RowLayout,
+    bg: [Option<Background>; 4],
+) -> Result<Design, String> {
+    let mut min = [0.; 4];
+    let mut max = [0.; 4];
+    if demands.is_empty() {
+        return Err("Нет сочетаний".into());
+    }
+    shell.settings.validate(shell.thickness_mm)?;
+    if shell.settings.wall_height && shell.wall.is_none() && !shell.second_order {
+        return Err("Для учёта высоты используйте Shell::wall".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if demands.iter().any(|d| !ids.insert(d.id)) {
+        return Err("Повторяется номер сочетания".into());
+    }
+    for i in 0..4 {
+        if let Some(b) = bg[i] {
+            if !(b.area_cm2.is_finite()
+                && b.area_cm2 > 0.
+                && (6.0..=40.).contains(&b.diameter_mm)
+                && limits[i].first().is_some_and(|r| r.area_cm2 >= b.area_cm2))
+            {
+                return Err("Проверьте площадь и диаметр фона".into());
+            }
+        }
+        if limits[i].is_empty()
+            || limits[i]
+                .windows(2)
+                .any(|p| !p[0].area_cm2.is_finite() || p[0].cover_mm > p[1].cover_mm)
+            || limits[i].iter().any(|b| {
+                !(b.area_cm2 > 0.
+                    && b.cover_mm > 0.
+                    && b.cover_mm < shell.thickness_mm / 2.
+                    && (6.0..=40.).contains(&b.diameter_mm.unwrap_or(shell.settings.diameter_mm)))
+            })
+        {
+            return Err("Неверные параметры рядов".into());
+        }
+        if shell.wall.is_some()
+            && !shell.second_order
+            && i >= 2
+            && (limits[i].len() != 1
+                || limits[i][0].cover_mm != [shell.settings.asby, shell.settings.asty][i - 2])
+        {
+            return Err("Для устойчивости пока поддерживается один вертикальный ряд на грань с привязкой из Settings".into());
+        }
+        min[i] = (shell.thickness_mm * shell.settings.minimum_percent / 10.)
+            .max(bg[i].map_or(0., |b| b.area_cm2));
+        max[i] = (shell.thickness_mm * shell.settings.maximum_percent.unwrap_or(100.) / 10.)
+            .min(limits[i].iter().map(|b| b.area_cm2).sum());
+        if min[i] <= 0. || min[i] > max[i] {
+            return Err("Проверьте минимальные и максимальные площади".into());
+        }
+    }
+    let search = Search {
+        shell,
+        demands,
+        limits,
+        bg,
+        min,
+        max,
+    };
+    let sec = search.section(min)?;
+    for d in demands {
+        for f in [d.design, d.design_long, d.normative, d.normative_long] {
+            sec.target(f)?;
+        }
+    }
+    search.run()
+}

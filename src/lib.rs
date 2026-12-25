@@ -1,6 +1,8 @@
 //! Reinforcement of concrete plates and walls. See [`Shell`] for the single-section API.
 //! The batch API [`run`] and [`DesignJob`] use the same mechanical model.
 mod design;
+/// Экспериментальный подбор и проверка по совместному равновесию шести усилий.
+pub mod layered;
 pub mod ndm;
 mod table;
 pub use rows::{DesignMethod, WoodLimit, WoodRule};

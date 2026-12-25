@@ -1,0 +1,239 @@
+//! Проверка сечения слоистой оболочки с заданными физическими рядами.
+pub use crate::{BarRow, Demand, Forces as Load, RowLayout, Settings, Shell};
+use crate::{CONCRETE, STEEL};
+mod design;
+mod kernel;
+mod limit;
+pub use design::{design, Design};
+mod service;
+mod solver;
+mod tangent;
+#[cfg(test)]
+mod tests;
+pub use service::{Crack, RowResult, Service, Width};
+pub use solver::Solution;
+
+/// Серединные εx, εy, γxy и приращения к верхней грани, все в промилле.
+pub type State = [f64; 6];
+type Forces = [f64; 6];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Design,
+    Sustained,
+    Before,
+    Cracked,
+}
+
+#[derive(Clone, Copy)]
+struct Material {
+    rb: f64,
+    rbt: f64,
+    eb: f64,
+    rs: f64,
+    rsc: f64,
+    eb0: f64,
+    ebt0: f64,
+}
+
+fn concrete(e: f64, m: Material, beta: f64) -> f64 {
+    let (r, ep, factor) = if e < 0. {
+        (m.rb, m.eb0, beta)
+    } else {
+        (m.rbt, m.ebt0, 1.)
+    };
+    if r == 0. {
+        return 0.;
+    }
+    let u = e.abs();
+    let e1 = 0.6 * r / m.eb;
+    // Площадка растяжения продолжена только для поиска равновесия до трещины.
+    let stress = if u <= e1 {
+        m.eb * u
+    } else if u >= ep {
+        r
+    } else {
+        r * (0.6 + 0.4 * (u - e1) / (ep - e1))
+    };
+    stress.copysign(e) * factor
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub group: usize,
+    pub index: usize,
+    pub area: f64,
+    pub cover: f64,
+    pub diameter: f64,
+    /// Координата 2z/h относительно середины.
+    pub t: f64,
+}
+impl Row {
+    fn axis(&self) -> usize {
+        self.group / 2
+    }
+    pub fn strain(&self, q: State) -> f64 {
+        let j = self.axis();
+        q[j] + self.t * q[j + 3]
+    }
+    fn stress(&self, q: State, m: Material) -> f64 {
+        (200. * self.strain(q)).clamp(-m.rsc, m.rs)
+    }
+}
+pub struct Section {
+    h: f64,
+    settings: Settings,
+    rows: Vec<Row>,
+    within_area_limits: bool,
+}
+#[derive(Debug)]
+pub struct Check {
+    pub full: Solution,
+    pub sustained: Solution,
+    pub service: Service,
+    pub within_area_limits: bool,
+}
+impl Check {
+    pub fn passed(&self) -> bool {
+        self.within_area_limits
+            && self.full.passed()
+            && self.sustained.passed()
+            && self.service.passed()
+    }
+}
+impl Section {
+    /// Проверка фактических рядов. Для стены сначала учтите второй порядок
+    /// в передаваемых усилиях и установите флаг second_order.
+    pub fn new(shell: &Shell, layout: &RowLayout) -> Result<Self, String> {
+        if shell.wall.is_some() && !shell.second_order {
+            return Err(
+                "Для стены передайте уже скорректированные усилия с признаком second_order".into(),
+            );
+        }
+        let h = shell.thickness_mm;
+        let settings = shell.settings;
+        // Глубины задаются в RowLayout, исходные одиночные привязки здесь не используются.
+        Settings {
+            asbx: h / 4.,
+            asby: h / 4.,
+            astx: h / 4.,
+            asty: h / 4.,
+            ..settings
+        }
+        .validate(h)?;
+        let mut rows = Vec::new();
+        let mut within = true;
+        let mut occupied = 0.;
+        for (group, bars) in layout.iter().enumerate() {
+            let mut sum = 0.;
+            for (index, b) in bars.iter().enumerate() {
+                let (a, d, diameter) = (
+                    b.area_cm2,
+                    b.cover_mm,
+                    b.diameter_mm.unwrap_or(settings.diameter_mm),
+                );
+                if !(a.is_finite()
+                    && a >= 0.
+                    && d > 0.
+                    && d < h * 0.5
+                    && (6.0..=40.).contains(&diameter))
+                {
+                    return Err(format!("Недопустимый ряд в группе {group}, индекс {index}"));
+                }
+                if a == 0. {
+                    continue;
+                }
+                sum += a;
+                let t = (1. - 2. * d / h) * if group % 2 == 0 { -1. } else { 1. };
+                rows.push(Row {
+                    group,
+                    index,
+                    area: a,
+                    cover: d,
+                    diameter,
+                    t,
+                });
+            }
+            if sum <= 0. {
+                return Err(format!("Нет арматуры в группе {group}"));
+            }
+            occupied += 0.1 * sum;
+            within &= sum + 1e-10 >= settings.minimum_percent * h / 10.
+                && settings
+                    .maximum_percent
+                    .is_none_or(|v| sum <= v * h / 10. + 1e-10);
+        }
+        if occupied >= h {
+            return Err("Площадь стержней исчерпывает сечение".into());
+        }
+        Ok(Self {
+            h,
+            settings,
+            rows,
+            within_area_limits: within,
+        })
+    }
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+    fn material(&self, stage: Stage) -> Material {
+        let (_, rb, eb, ser, rt) = CONCRETE[self.settings.concrete];
+        let (_, rs, rsc, s) = STEEL[self.settings.steel];
+        let (rb, rbt, rs, rsc) = match stage {
+            Stage::Design => (rb, 0., rs, rsc),
+            Stage::Sustained => (0.9 * rb, 0., rs, rs.min(500.)),
+            Stage::Before => (ser, rt, s, s),
+            Stage::Cracked => (ser, 0., s, s),
+        };
+        Material {
+            rb,
+            rbt,
+            eb,
+            rs,
+            rsc,
+            eb0: 0.002,
+            ebt0: 0.0001,
+        }
+    }
+    // Во внутренней системе последние три компоненты нормированы на h/2.
+    fn response(&self, q: State, m: Material) -> Forces {
+        let mut r = kernel::gross(q, self.h, m);
+        for x in &mut r[3..] {
+            *x *= 2000. / self.h;
+        }
+        for bar in &self.rows {
+            let mut delta = kernel::stress_at(q, bar.t, m).map(|s| -s);
+            delta[bar.axis()] += bar.stress(q, m);
+            for j in 0..3 {
+                let f = 0.1 * bar.area * delta[j];
+                r[j] += f;
+                r[j + 3] += bar.t * f;
+            }
+        }
+        r
+    }
+    /// Внутренние N (кН/м) и M (кН·м/м) для состояния в промилле.
+    pub fn resultants(&self, q: State, stage: Stage) -> Load {
+        let f = self.response(q, self.material(stage));
+        Load {
+            n: [f[0], f[1], f[2]],
+            m: [f[3], f[4], f[5]].map(|x| -x * self.h / 2000.),
+        }
+    }
+    fn target(&self, d: Load) -> Result<Forces, String> {
+        let mut goal = [0.; 6];
+        goal[..3].copy_from_slice(&d.n);
+        goal[3..].copy_from_slice(&d.m.map(|x| -x * 2000. / self.h));
+        if !goal.iter().all(|v| v.is_finite()) {
+            return Err("Нечисловые усилия".into());
+        }
+        Ok(goal)
+    }
+    pub fn check(&self, d: Demand) -> Result<Check, String> {
+        Ok(Check {
+            full: self.strength(d.design, false)?,
+            sustained: self.strength(d.design_long, true)?,
+            service: self.service(d.normative, d.normative_long)?,
+            within_area_limits: self.within_area_limits,
+        })
+    }
+}
