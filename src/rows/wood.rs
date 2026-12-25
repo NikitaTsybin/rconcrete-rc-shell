@@ -38,13 +38,14 @@ impl WoodLimit {
 }
 
 struct Axis<'a> {
+    factors: ConcreteFactors,
     sec: ndm::Section,
     bars: &'a [(f64, f64)],
 }
 impl Axis<'_> {
     fn capacity(&self, n: f64, sign: f64, duration: Duration) -> f64 {
         let mut sec = self.sec;
-        duration.apply(&mut sec);
+        duration.apply(&mut sec, self.factors);
         let h = sec.h;
         let dt = h - if sign > 0. { sec.ab } else { sec.at };
         let target = n * 1000.;
@@ -120,6 +121,7 @@ impl Axis<'_> {
 }
 
 struct Axes {
+    factors: ConcreteFactors,
     strips: [StripRows; 2],
     sections: [ndm::Section; 2],
 }
@@ -134,19 +136,24 @@ impl Axes {
             )
         });
         let sections = std::array::from_fn(|i| strips[i].section(g, false));
-        Self { strips, sections }
+        Self {
+            factors: g.settings.concrete_factors,
+            strips,
+            sections,
+        }
     }
     // Avoid repeated expensive failed equilibrium iterations when finding K.
     // Every accepted endpoint must also solve the original equilibrium equations.
     fn inside(&self, s: State, i: usize, t: f64) -> bool {
         let axis = Axis {
+            factors: self.factors,
             sec: self.sections[i],
             bars: &self.strips[i].bars,
         };
         let [n, m] = shift(s.f, i, t);
         if crate::table::screening() {
             let mut sec = axis.sec;
-            s.duration.apply(&mut sec);
+            s.duration.apply(&mut sec, self.factors);
             if let Some(ok) = crate::table::classify(sec, axis.bars, [n, m]) {
                 return ok;
             }
@@ -160,7 +167,7 @@ impl Axes {
     }
     fn verify_strip(&self, s: State, i: usize, t: f64, allow_table: bool) -> bool {
         let mut sec = self.sections[i];
-        s.duration.apply(&mut sec);
+        s.duration.apply(&mut sec, self.factors);
         let [n, m] = shift(s.f, i, t);
         if allow_table && crate::table::screening() {
             if let Some(ok) = crate::table::classify(sec, &self.strips[i].bars, [n, m]) {
@@ -272,6 +279,7 @@ fn states(cases: &[Combined]) -> Vec<State> {
 enum Cut {
     Axis(usize),
     Local(usize, usize),
+    Refined(Direction),
 }
 
 fn wall_states(cases: &[Combined]) -> Vec<State> {
@@ -294,7 +302,45 @@ struct Checks<'a> {
     active: Vec<Cut>,
     maxima: Vec<Option<usize>>,
 }
+fn passes_direction(g: &Group, rows: &RowLayout, data: &[State], dir: Direction) -> bool {
+    let a = dir.angle_rad;
+    let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
+    data.iter().filter(|s| s.id == dir.combination).all(|s| {
+        let mut sec = strip.section(g, false);
+        s.duration.apply(&mut sec, g.settings.concrete_factors);
+        sec.row_equilibrium(s.f.angle(a), &strip.bars, false, None)
+            .is_some()
+    })
+}
+impl Shell {
+    pub(crate) fn trial_direction(
+        &self,
+        d: &[Demand],
+        rows: &RowLayout,
+        dir: Direction,
+    ) -> Result<bool, String> {
+        let (g, raw) = prepare(self, rows, d)?;
+        let (cases, _) = actions(&g, &raw, rows)?;
+        Ok(passes_direction(&g, rows, &states(&cases), dir))
+    }
+}
 impl Checks<'_> {
+    // Уточнённая проверка может обнаружить отказ между целыми градусами.
+    // Проверяем найденное направление и на следующих пробах, каждый раз
+    // с новыми привязками и действующими усилиями данного сочетания.
+    fn checked_trial(&mut self, rows: &RowLayout, full: bool, confirm: bool) -> bool {
+        if !self.test(rows, full) {
+            return false;
+        }
+        if !full || !confirm {
+            return true;
+        }
+        if let Some(dir) = peak::confirm_trial(self.g, self.cases, rows) {
+            self.active.push(Cut::Refined(dir));
+            return false;
+        }
+        true
+    }
     // Keep raw cases for subsequent trials. The list is indexed by state,
     // including the reverse eccentricity branch, without deduplication.
     fn trial_rows(&mut self, rows: &RowLayout) -> bool {
@@ -333,11 +379,14 @@ impl Checks<'_> {
         for &cut in self.active.iter().rev() {
             let pass = match cut {
                 Cut::Axis(i) => wa(i),
+                Cut::Refined(dir) => passes_direction(self.g, rows, self.data, dir),
                 Cut::Local(i, j) => {
                     let a = (j as f64).to_radians();
                     let strip = StripRows::new(rows, self.g.h, a, self.g.settings.diameter_mm);
                     let mut sec = strip.section(self.g, false);
-                    self.data[i].duration.apply(&mut sec);
+                    self.data[i]
+                        .duration
+                        .apply(&mut sec, self.g.settings.concrete_factors);
                     sec.row_equilibrium(self.data[i].f.angle(a), &strip.bars, false, None)
                         .is_some()
                 }
@@ -521,8 +570,7 @@ impl Shell {
             optimize([lower; 4], cap, start, |q, full| {
                 let rows = make(q);
                 if g.wall.is_none() {
-                    return checks.test(&rows, full)
-                        && (!full || !confirm || peak::confirm_trial(&g, &c, &rows).is_none());
+                    return checks.checked_trial(&rows, full, confirm);
                 }
                 let Ok((cases, _)) = actions(&g, &c, &rows) else {
                     return false;
@@ -539,8 +587,7 @@ impl Shell {
                     active: std::mem::take(&mut checks.active),
                     maxima: std::mem::take(&mut checks.maxima),
                 };
-                let ok = current.test(&rows, full)
-                    && (!full || !confirm || peak::confirm_trial(&g, &cases, &rows).is_none());
+                let ok = current.checked_trial(&rows, full, confirm);
                 checks.active = current.active;
                 checks.maxima = current.maxima;
                 ok
@@ -777,6 +824,7 @@ mod tests {
             let (g, _) = prepare(&s, &rows, &[d.clone()]).unwrap();
             let strip = StripRows::new(&rows, g.h, 0., 32.);
             let axis = Axis {
+                factors: g.settings.concrete_factors,
                 sec: strip.section(&g, false),
                 bars: &strip.bars,
             };
@@ -786,7 +834,7 @@ mod tests {
                         let m = axis.capacity(n, sign, duration);
                         assert!(m.is_finite() && m > 0.);
                         let mut sec = axis.sec;
-                        duration.apply(&mut sec);
+                        duration.apply(&mut sec, axis.factors);
                         let ok = |r: f64| {
                             sec.row_equilibrium([n, sign * m * r], axis.bars, false, None)
                                 .is_some()

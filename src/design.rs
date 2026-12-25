@@ -372,7 +372,104 @@ impl Plan<'_> {
         }
         Ok(rows)
     }
+    // Допустимый добор по одной грани может быть намного дороже
+    // пропорционального роста от раскладки ПС1. Ограничиваем поиск
+    // текущей стоимостью и проверяем фактические ряды после округления.
     fn service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
+        let mut best = self.directed_service(base)?;
+        let start = totals(base);
+        let budget = sum(&best.0) - sum(base);
+        if budget < 0.015 {
+            return Ok(best);
+        }
+        let caps: [f64; 4] = std::array::from_fn(|i| self.group_cap(i) as f64 / 100.);
+        let candidate = |scale: f64| {
+            self.make(std::array::from_fn(|i| {
+                (start[i] * scale).min(caps[i]).max(start[i])
+            }))
+        };
+        let mut lo = 1.;
+        let mut hi = 1. + (budget - 1e-7) / sum(base);
+        // Начинаем у верхней границы доступного бюджета.
+        // Если найден более экономичный допустимый вариант, уточняем шаг.
+        let mut seen: Option<[f64; 4]> = None;
+        for _ in 0..18 {
+            if hi <= lo {
+                break;
+            }
+            let scale = if seen.is_none() { hi } else { (lo + hi) * 0.5 };
+            let Some(rows) = candidate(scale) else { break };
+            let cost = sum(&rows);
+            if cost <= sum(base) + 1e-8 {
+                lo = scale;
+                seen = Some(start);
+                continue;
+            }
+            if cost >= sum(&best.0) - 1e-8 {
+                hi = scale;
+                seen = Some(totals(&rows));
+                continue;
+            }
+            if seen == Some(totals(&rows)) && (hi - lo) * sum(base) < 0.001 {
+                break;
+            }
+            seen = Some(totals(&rows));
+            if Self::above(base, &rows) {
+                if let Some(v) = self.shell.feasible_trial(&self.sls, &rows) {
+                    if self.accepts(&rows)?
+                        && (!self.needs_angular_confirmation()
+                            || self.angular_result(&rows)?.is_none())
+                    {
+                        best = (rows, v);
+                        hi = scale;
+                        continue;
+                    }
+                }
+            }
+            lo = scale;
+        }
+        // После общего увеличения ПС2 проверяем, нужны ли добавки
+        // во всех четырёх группах. Нижняя граница — реальные ряды ПС1.
+        let a = totals(&best.0);
+        if !self.symmetric && (0..4).all(|j| a[j] > start[j] + 1e-8) {
+            let mut order = [0, 1, 2, 3];
+            order.sort_by(|&i, &j| (a[j] - start[j]).total_cmp(&(a[i] - start[i])));
+            for i in order {
+                let mut low = rows::units(start[i]);
+                let mut high = rows::units(a[i]);
+                for step in 0..16 {
+                    if high <= low + 1 && step > 0 {
+                        break;
+                    }
+                    let test = if step == 0 {
+                        low
+                    } else {
+                        low + (high - low) / 2
+                    };
+                    let mut trial = totals(&best.0);
+                    trial[i] = test as f64 / 100.;
+                    if let Some(rows) = self
+                        .make(trial)
+                        .filter(|r| Self::above(base, r) && sum(r) < sum(&best.0) - 1e-8)
+                    {
+                        if let Some(v) = self.shell.feasible_trial(&self.sls, &rows) {
+                            if self.accepts(&rows)?
+                                && (!self.needs_angular_confirmation()
+                                    || self.angular_result(&rows)?.is_none())
+                            {
+                                best = (rows, v);
+                                high = test;
+                                continue;
+                            }
+                        }
+                    }
+                    low = test;
+                }
+            }
+        }
+        Ok(best)
+    }
+    fn directed_service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
         let (rows, v) = self.greedy_service(base)?;
         let added = totals(&rows)
             .into_iter()
@@ -405,12 +502,7 @@ impl Plan<'_> {
         Ok((rows, v))
     }
     fn greedy_service(&self, base: &RowLayout) -> Result<(RowLayout, Verification), String> {
-        let check = |rows: &RowLayout| {
-            self.shell
-                .check_rows(&self.sls, rows)
-                .ok()
-                .filter(Verification::passed)
-        };
+        let check = |rows: &RowLayout| self.shell.feasible_trial(&self.sls, rows);
         if let Some(report) = check(base) {
             return Ok((base.clone(), report));
         }
@@ -522,8 +614,8 @@ impl Plan<'_> {
             if !Self::above(base, &rows) {
                 return None;
             }
-            let report = self.shell.check_rows(&self.sls, &rows).ok()?;
-            if !report.passed() || !self.accepts(&rows).ok()? {
+            let report = self.shell.feasible_trial(&self.sls, &rows)?;
+            if !self.accepts(&rows).ok()? {
                 return None;
             }
             if matches!(self.method, DesignMethod::Angular | DesignMethod::Combined)
@@ -659,6 +751,7 @@ impl Shell {
         run: impl FnOnce(&Plan<'_>, bool) -> Result<T, String>,
     ) -> Result<T, String> {
         // У стены Y задана моделью устойчивости. Перестановка меняет задачу.
+        let _angles = self.selection_scope(method);
         let order = if self.wall.is_some() {
             std::cmp::Ordering::Less
         } else {
@@ -792,16 +885,17 @@ impl Plan<'_> {
         seed: RowLayout,
         service: Option<Verification>,
     ) -> Result<(RowLayout, Option<Verification>), String> {
-        if self.accepts(&seed)?
-            && self.angular_result(&seed)?.is_none()
-            && self
-                .shell
-                .refined_strength_failure(&self.uls, &seed)?
-                .is_none()
-        {
-            return Ok((seed, service));
+        let mut witness = None;
+        if self.accepts(&seed)? {
+            witness = match self.angular_result(&seed)? {
+                Some(dir) => Some(dir),
+                None => self.shell.refined_strength_failure(&self.uls, &seed)?,
+            };
+            if witness.is_none() {
+                return Ok((seed, service));
+            }
         }
-        self.supplement_strength(&seed, service.is_some())
+        self.supplement_strength(&seed, service.is_some(), witness)
             .ok_or_else(|| match self.method {
                 DesignMethod::Angular => {
                     "Не найдена раскладка после итоговой проверки Капра–Мори".into()
@@ -814,6 +908,7 @@ impl Plan<'_> {
         &self,
         seed: &RowLayout,
         service: bool,
+        mut witness: Option<Direction>,
     ) -> Option<(RowLayout, Option<Verification>)> {
         let start = totals(seed).map(rows::units);
         let free: [u32; 4] = std::array::from_fn(|i| self.group_cap(i).saturating_sub(start[i]));
@@ -828,26 +923,29 @@ impl Plan<'_> {
             if cap == 0 || (mask == 15 && delta.iter().filter(|v| **v > 0).count() < 2) {
                 continue;
             }
-            let trial = |step: u32| {
+            let make = |step: u32| {
                 let q = std::array::from_fn(|i| (start[i] + step.min(delta[i])) as f64 / 100.);
-                let r = self.make(q)?;
-                if !Self::above(seed, &r)
-                    || !self.confirmed(&r)
-                    || self
-                        .shell
-                        .refined_strength_failure(&self.uls, &r)
-                        .ok()?
-                        .is_some()
-                {
+                self.make(q)
+            };
+            let mut trial = |step: u32| {
+                let r = make(step)?;
+                if !Self::above(seed, &r) {
+                    return None;
+                }
+                if let Some(dir) = witness {
+                    if !self.shell.trial_direction(&self.uls, &r, dir).ok()? {
+                        return None;
+                    }
+                }
+                if !self.confirmed(&r) {
+                    return None;
+                }
+                if let Some(dir) = self.shell.refined_strength_failure(&self.uls, &r).ok()? {
+                    witness = Some(dir);
                     return None;
                 }
                 let report = if service {
-                    Some(
-                        self.shell
-                            .check_rows(&self.sls, &r)
-                            .ok()
-                            .filter(Verification::passed)?,
-                    )
+                    Some(self.shell.feasible_trial(&self.sls, &r)?)
                 } else {
                     None
                 };
@@ -856,6 +954,15 @@ impl Plan<'_> {
             let mut l = 0;
             let mut h = 1;
             loop {
+                // После пробы l любой следующий шаг добавляет не меньше,
+                // чем l+1. Сравниваем реальные площади, включая дробный фон.
+                // Монотонность несущей способности здесь не требуется.
+                if best
+                    .as_ref()
+                    .is_some_and(|b| make(l + 1).is_some_and(|r| sum(&r) >= sum(&b.0)))
+                {
+                    break;
+                }
                 if let Some(mut found) = trial(h) {
                     while h - l > 1 {
                         let mid = (h + l) / 2;
@@ -910,8 +1017,21 @@ impl Plan<'_> {
         } else {
             (rows, verification)
         };
-        if !plan.needs_angular_confirmation() && !plan.accepts(&rows)? {
-            return Err("Итоговая проверка прочности не пройдена".into());
+        if !plan.needs_angular_confirmation() {
+            if !plan.accepts(&rows)? {
+                return Err("Итоговая проверка прочности не пройдена".into());
+            }
+            // Сохраняем собственный критерий Вуда, но не выдаём отчёт ПС2 за
+            // подтверждение прочности на наклонной полосе.
+            verification.strength_failure =
+                self.shell.check_rows(&plan.uls, &rows)?.strength_failure;
+            if let Some(x) = verification.strength_failure {
+                return Err(format!(
+                    "Вуд: не подтверждена наклонная полоса, сочетание {}, угол {:.4}°",
+                    x.combination,
+                    x.angle_rad.to_degrees()
+                ));
+            }
         }
         verification.wall_effects = rows::effects(self.shell, &plan.uls, &rows)?;
         if !verification.passed() {

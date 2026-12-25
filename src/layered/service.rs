@@ -2,7 +2,10 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub struct Crack {
+    /// Доля нагрузки на участке, где образовалась трещина.
     pub lambda: f64,
+    pub path: CrackPath,
+    pub axial_only: bool,
     pub face: i8,
     pub angle_rad: f64,
     pub before: Solution,
@@ -59,7 +62,7 @@ fn onset(q: State) -> Option<(f64, i8)> {
 impl Section {
     // Уточняем одновременно шесть деформаций и множитель нагрузки.
     // На каждом шаге нормируем эпюру до первого достижения предела.
-    fn ray(&self, goal: Forces, initial: State) -> Option<(f64, Solution)> {
+    fn ray(&self, offset: Forces, goal: Forces, initial: State) -> Option<(f64, Solution)> {
         let m = self.material(Stage::Before);
         let mut q = initial;
         let mut k = 1.;
@@ -92,7 +95,7 @@ impl Section {
             q = q.map(|v| v * hi);
             k *= hi;
             let f = self.response(q, m);
-            let r: State = std::array::from_fn(|i| k * goal[i] - f[i]);
+            let r: State = std::array::from_fn(|i| offset[i] + k * goal[i] - f[i]);
             let size = r.iter().map(|x| x.abs()).fold(0., f64::max);
             if !size.is_finite() || !(k > 0.) {
                 return None;
@@ -153,7 +156,7 @@ impl Section {
                     return out;
                 }
                 let area = total[row.group];
-                let d = area / perimeter[row.group];
+                let d = crate::equivalent_diameter(area, perimeter[row.group]);
                 let q = c.before.q;
                 let high = q[j] + q[j + 3].abs();
                 let low = q[j] - q[j + 3].abs();
@@ -183,7 +186,7 @@ impl Section {
     }
     fn service_response(&self, f: Load) -> Result<Response, String> {
         let goal = self.target(f)?;
-        let at = |k: f64| goal.map(|v| k * v);
+
         let valid = |s: &Solution| {
             s.passed()
                 && self.rows.iter().all(|r| {
@@ -205,16 +208,37 @@ impl Section {
                 overstress: false,
             });
         }
+        let mut direction = goal;
+        let mut offset = [0.; 6];
+        let mut axial_only = false;
+        let path = self.settings.crack_path;
+        if path == CrackPath::FixedN && goal[..3].iter().any(|v| *v != 0.) {
+            let axial = std::array::from_fn(|i| if i < 3 { goal[i] } else { 0. });
+            if self
+                .solve(axial, Stage::Before, None)
+                .is_some_and(|s| onset(s.q).is_none() && valid(&s))
+            {
+                offset = axial;
+                direction[..3].fill(0.);
+            } else {
+                direction = axial;
+                axial_only = true;
+            }
+        }
+        let at = |k: f64| std::array::from_fn(|i| offset[i] + k * direction[i]);
         let (mut lo, mut hi) = (0., 1.);
-        let mut upper = trial;
+        let mut upper = if axial_only { None } else { trial };
         let mut seed = None;
         // Недостижимый пробный уровень ограничивает поиск, но не подтверждает трещину.
-        if let Some((lambda, v)) = self.ray(goal, seed0) {
+        if let Some((lambda, v)) = self.ray(offset, direction, seed0) {
             hi = lambda;
             lo = lambda;
             upper = Some(v);
         } else if upper.is_none() {
-            upper = self.solve(goal, Stage::Before, None);
+            upper = self.solve(at(1.), Stage::Before, None);
+            if axial_only && upper.as_ref().is_some_and(|s| onset(s.q).is_none()) {
+                return Err("ПС2: не подтверждено мембранное состояние".into());
+            }
             if let Some(s) = upper.as_ref().filter(|s| onset(s.q).is_none() && valid(s)) {
                 return Ok(Response {
                     applied: s.clone(),
@@ -261,6 +285,8 @@ impl Section {
         let overstress = !valid(&after) || !valid(&applied);
         let c = Crack {
             lambda: hi,
+            path,
+            axial_only,
             angle_rad,
             face,
             before,

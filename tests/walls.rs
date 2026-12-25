@@ -160,15 +160,22 @@ fn accidental_eccentricity_is_explicit_for_both_moment_signs() {
         s.settings.wall_eccentricity = mode;
         for sign in [-1., 1.] {
             let d = load(1000., sign * 6.);
+            let both = mode == WallEccentricity::Minimum;
+            let primary = if both { 1. } else { sign };
             for geometric in [false, true] {
                 s.second_order = geometric;
                 let v = s.strip(d, [10.; 4], std::f64::consts::FRAC_PI_2).unwrap();
                 if geometric {
                     assert!(v.wall_effects.is_empty());
-                    assert!((v.design[1] - sign * m0).abs() < 1e-10);
+                    assert!((v.design[1] - primary * m0).abs() < 1e-10);
+                    assert_eq!(v.design_reverse.is_some(), both);
+                    if both {
+                        assert!((v.design_reverse.unwrap()[1] + m0).abs() < 1e-10);
+                    }
                 } else {
-                    assert_eq!(v.wall_effects.len(), 2);
+                    assert_eq!(v.wall_effects.len(), if both { 4 } else { 2 });
                     for e in v.wall_effects {
+                        let sign = if e.reverse { -1. } else { primary };
                         assert!((e.m0_kn_m_per_m - sign * m0).abs() < 1e-10);
                         assert!(e.eta > 1.);
                         assert!((e.my_kn_m_per_m - sign * m0 * e.eta).abs() < 1e-9);

@@ -63,7 +63,7 @@ impl Search<'_> {
             (Load::default(), true),
         ];
         if self.shell.wall.is_some()
-            && !self.shell.second_order
+            && self.shell.settings.wall_height
             && (d.design.n[1] < 0. || d.design_long.n[1] < 0.)
         {
             let s = self.shell.strip(d, a, std::f64::consts::FRAC_PI_2)?;
@@ -197,6 +197,11 @@ impl Search<'_> {
     fn adjust(&self, a: Areas, mut next: Areas) -> Result<Areas, String> {
         for j in 0..4 {
             next[j] = next[j].min(self.max[j]);
+        }
+        if next == a {
+            // Активная группа заполнена. Рост остальных может изменить
+            // равновесие, после чего повторно проверим все сочетания.
+            next = std::array::from_fn(|j| (a[j] * 1.12).min(self.max[j]));
         }
         if next == a {
             return Err("Исчерпан диапазон подбора".into());

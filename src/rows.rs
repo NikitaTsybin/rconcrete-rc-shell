@@ -42,6 +42,7 @@ pub(crate) fn totals(rows: &RowLayout) -> [f64; 4] {
     std::array::from_fn(|i| rows[i].iter().map(|r| r.area_cm2).sum())
 }
 
+pub(super) mod review;
 fn prepare(
     shell: &Shell,
     rows: &RowLayout,
@@ -67,6 +68,9 @@ fn prepare(
         if layer.is_empty() || !layer.iter().map(|r| r.area_cm2).sum::<f64>().is_finite() {
             return Err(format!("Проверьте площади рядов группы {}", i + 1));
         }
+    }
+    if totals(rows).iter().sum::<f64>() >= 10. * shell.thickness_mm {
+        return Err("Сумма площадей арматуры исчерпывает сечение. Проверьте единицы см²/м".into());
     }
     let s = &mut model.settings;
     [s.asbx, s.astx, s.asby, s.asty] = std::array::from_fn(|i| rows[i][0].cover_mm);
@@ -145,7 +149,7 @@ impl StripRows {
                 }
             }
             bars[split..].sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-            diameter[face] = total / perimeter;
+            diameter[face] = equivalent_diameter(total, perimeter);
             if face == 0 {
                 split = bars.len()
             }
@@ -170,17 +174,28 @@ impl StripRows {
         grid: &mut Vec<Option<[f64; 3]>>,
         law: CrackLaw,
         #[allow(unused_variables, unused_mut)] mut probe: Option<&mut Vec<[f64; 7]>>,
-    ) -> Result<(Vec<f64>, f64, bool), String> {
+    ) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
+        self.traced(g, load, grid, law, probe, None)
+    }
+    fn traced(
+        &self,
+        g: &Group,
+        load: [f64; 2],
+        grid: &mut Vec<Option<[f64; 3]>>,
+        law: CrackLaw,
+        #[allow(unused_variables, unused_mut)] mut probe: Option<&mut Vec<[f64; 7]>>,
+        trace: Option<&mut Option<angular::Trace>>,
+    ) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
         let mut out = vec![0.; self.bars.len()];
         if load.iter().all(|v| v.abs() < 1e-10) {
-            return Ok((out, 0., false));
+            return Ok((out, 0., false, -1., false));
         }
         let sec = self.section(g, true);
         let boundary = {
             use crate::strain::Trial;
             let candidate = sec.strain_trial(load, &self.bars);
             match candidate {
-                Trial::Clear => return Ok((out, 0., false)),
+                Trial::Clear(t) => return Ok((out, 0., false, t.e - sec.beta_crack(t.k), false)),
                 Trial::Crack(b) => Some(b),
                 Trial::Retry => sec.row_crack_ray(load, &self.bars, true, Some(grid)),
             }
@@ -194,18 +209,65 @@ impl StripRows {
             sec.row_equilibrium(load, &self.bars, true, seed)
                 .ok_or("Нет равновесия до образования трещин")?;
             let ratio = 0.;
-            return Ok((out, ratio, false));
+            return Ok((out, ratio, false, -1., false));
+        };
+        // Критерий образования при фактической нагрузке одинаков для обоих вариантов.
+        let mut path = g.settings.crack_path;
+        let (fraction, pre, at_crc) = if path == CrackPath::FixedN && load[1].abs() > 1e-10 {
+            let axial = [load[0], 0.];
+            let first = if load[0] > 0. {
+                match sec.strain_trial(axial, &self.bars) {
+                    crate::strain::Trial::Clear(_) => None,
+                    crate::strain::Trial::Crack(b) => Some(b),
+                    crate::strain::Trial::Retry => sec.row_crack_ray(axial, &self.bars, true, None),
+                }
+                .filter(|b| b.0 <= 1. + 1e-8)
+            } else {
+                None
+            };
+            if let Some((k, t)) = first {
+                (0., t, [k * load[0], 0.])
+            } else if (lambda - 1.).abs() <= 1e-8 {
+                // На самой границе фиксируем фактическую пару N,M. Допуск
+                // по лучу нельзя переносить на долю почти нулевого момента.
+                (1., pre, load)
+            } else {
+                let (k, t) = sec.fixed_n(load, &self.bars).ok_or_else(|| {
+                    format!(
+                        "Граница трещины при N={} и M={}, λ={lambda}",
+                        load[0], load[1]
+                    )
+                })?;
+                (k, t, [load[0], load[1] * k])
+            }
+        } else {
+            path = CrackPath::Proportional;
+            (lambda, pre, load.map(|v| v * lambda))
         };
         let crc = sec
-            .row_equilibrium(load.map(|v| v * lambda), &self.bars, false, Some(pre))
-            .ok_or("Нет равновесия при образовании трещин")?;
+            .row_equilibrium(at_crc, &self.bars, false, Some(pre))
+            .ok_or_else(|| {
+                format!(
+                    "Нет равновесия при образовании трещины, N={}, M={}",
+                    at_crc[0], at_crc[1]
+                )
+            })?;
         let state = sec
             .row_equilibrium(load, &self.bars, false, Some(crc))
             .ok_or("Нет равновесия при нормативных усилиях")?;
+        if let Some(t) = trace {
+            *t = Some(angular::Trace {
+                path,
+                lambda: fraction,
+                pre,
+                crc,
+                state,
+            })
+        }
         let phi3 = match law {
             CrackLaw::FullTension => {
                 let Some(phi) = service_phi3(state, sec) else {
-                    return Ok((out, 1. / lambda, false));
+                    return Ok((out, 1. / lambda, false, 0., fraction == 0.));
                 };
                 phi
             }
@@ -274,7 +336,13 @@ impl StripRows {
                 ];
             }
         }
-        Ok((out, 1. / lambda, full_tension(state, g.h)))
+        Ok((
+            out,
+            1. / lambda,
+            full_tension(state, g.h),
+            0.,
+            fraction == 0.,
+        ))
     }
 }
 // Only for ULS feasibility. Keep the first witness, distinguish short and sustained
@@ -306,7 +374,7 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
         for angle in f.principal_angles() {
             let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
             let mut q = strip.section(g, false);
-            duration.apply(&mut q);
+            duration.apply(&mut q, g.settings.concrete_factors);
             if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
                 .is_none()
             {
@@ -322,7 +390,7 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
         let sec = strip.section(g, false);
         for &(id, f, duration) in &states {
             let mut q = sec;
-            duration.apply(&mut q);
+            duration.apply(&mut q, g.settings.concrete_factors);
             if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
                 .is_none()
             {
@@ -344,7 +412,7 @@ fn service(
     early: bool,
     law: CrackLaw,
 ) -> Result<CrackReport, String> {
-    service_scan(g, cases, rows, angles, early, law, |_, _, _| {})
+    service_scan(g, cases, rows, angles, early, law, |_, _, _, _| {})
 }
 fn service_scan(
     g: &Group,
@@ -353,7 +421,7 @@ fn service_scan(
     angles: &[f64],
     early: bool,
     law: CrackLaw,
-    mut record: impl FnMut(usize, f64, u8),
+    mut record: impl FnMut(usize, f64, u8, [f64; 2]),
 ) -> Result<CrackReport, String> {
     let mut report = CrackReport::default();
     for &angle in angles {
@@ -404,7 +472,8 @@ fn service_scan(
             let mut flags = u8::from(full.2) + 2 * u8::from(long.2);
             flags |= 4 * u8::from(full.1 >= 1. / (1. + 1e-8));
             flags |= 8 * u8::from(long.1 >= 1. / (1. + 1e-8));
-            record(case_index, peak, flags);
+            flags |= 16 * u8::from(full.4) + 32 * u8::from(long.4);
+            record(case_index, peak, flags, [full.3, long.3]);
         }
     }
     Ok(report)
@@ -413,7 +482,18 @@ fn service_scan(
 impl Shell {
     /// Fixed, individually positioned rows. Row covers replace the four default covers.
     pub fn check_rows(&self, demands: &[Demand], rows: &RowLayout) -> Result<Verification, String> {
-        self.verify_rows(demands, rows, CrackLaw::FullTension, true)
+        self.verify_rows(demands, rows, CrackLaw::FullTension, true, false)
+    }
+    // В оптимизатор возвращается только полный отчёт для прошедшего кандидата.
+    // Уже обнаруженное превышение исключает вариант без продолжения обхода.
+    pub(crate) fn feasible_trial(
+        &self,
+        demands: &[Demand],
+        rows: &RowLayout,
+    ) -> Option<Verification> {
+        self.verify_rows(demands, rows, CrackLaw::FullTension, true, true)
+            .ok()
+            .filter(Verification::passed)
     }
     /// Intermediate trials use adaptive scans. Never use these as final acceptance.
     pub(crate) fn check_rows_with_law(
@@ -422,7 +502,7 @@ impl Shell {
         rows: &RowLayout,
         law: CrackLaw,
     ) -> Result<Verification, String> {
-        self.verify_rows(demands, rows, law, false)
+        self.verify_rows(demands, rows, law, false, false)
     }
     fn verify_rows(
         &self,
@@ -430,6 +510,7 @@ impl Shell {
         rows: &RowLayout,
         law: CrackLaw,
         confirm: bool,
+        reject_only: bool,
     ) -> Result<Verification, String> {
         let (g, raw) = prepare(self, rows, demands)?;
         let (cases, wall_effects) = actions(&g, &raw, rows)?;
@@ -453,7 +534,7 @@ impl Shell {
                 strength(&g, &cases, rows, &angles)
             },
             cracks: if confirm {
-                angular::confirm_widths(&g, &cases, rows, law)
+                angular::confirm_widths(&g, &cases, rows, law, reject_only)
             } else {
                 angular::envelope(&g, &cases, rows, &angles, false, law)
             },
@@ -1209,6 +1290,22 @@ mod tests {
         ];
         let (group, cases) = prepare(&shell, &rows, &d).unwrap();
         let integer: Vec<_> = (0..180).map(|a| (a as f64).to_radians()).collect();
+        let report = shell.check_rows(&d, &rows).unwrap();
+        let trial = shell.feasible_trial(&d, &rows).unwrap();
+        let (a, b) = (report.cracks.unwrap(), trial.cracks.unwrap());
+        assert_eq!([a.crack_long, a.crack_short], [b.crack_long, b.crack_short]);
+        let mut strict = shell;
+        strict.settings.acrcl = 0.1;
+        assert!(strict.feasible_trial(&d, &rows).is_none());
+        assert!(
+            strict
+                .check_rows(&d, &rows)
+                .unwrap()
+                .cracks
+                .unwrap()
+                .utilization
+                > 1.
+        );
         let normal = service(&group, &cases, &rows, &integer, false, CrackLaw::Sign).unwrap();
         let r = shell
             .check_rows_with_law(&d, &rows, CrackLaw::Sign)

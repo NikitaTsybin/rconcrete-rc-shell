@@ -74,6 +74,7 @@ impl Model {
 // For a given strip form supporting planes at both moment limits and at
 // the tension pole. At a row transition the next iteration relinearizes.
 struct Strip {
+    factors: ConcreteFactors,
     sec: ndm::Section,
     bars: Vec<(f64, f64)>,
     map: Vec<(usize, f64)>,
@@ -101,6 +102,7 @@ impl Strip {
         }
         debug_assert!(bars.len() <= crate::table::ROWS && limits.len() == 4);
         Self {
+            factors: g.settings.concrete_factors,
             sec: s.section(g, false),
             bars,
             map,
@@ -117,7 +119,7 @@ impl Strip {
         dm: f64,
     ) -> (f64, V) {
         let mut sec = self.sec;
-        duration.apply(&mut sec);
+        duration.apply(&mut sec, self.factors);
         let mut grad = [0.; 4];
         for &(j, w) in &self.map {
             grad[j] += 0.1 * sec.rs * w

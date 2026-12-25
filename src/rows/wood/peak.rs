@@ -1,4 +1,5 @@
 //! Per-action peaks ranked by strain.
+mod angle;
 impl Shell {
     pub(crate) fn refined_strength_failure(
         &self,
@@ -124,7 +125,7 @@ fn refine(g: &Group, rows: &RowLayout, pending: &[(State, Vec<usize>)]) -> Optio
         let trial = |a: f64| {
             let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
             let mut q = strip.section(g, false);
-            s.duration.apply(&mut q);
+            s.duration.apply(&mut q, g.settings.concrete_factors);
             q.row_equilibrium(s.f.angle(a), &strip.bars, false, None)
                 .is_none()
         };
@@ -138,6 +139,11 @@ fn refine(g: &Group, rows: &RowLayout, pending: &[(State, Vec<usize>)]) -> Optio
         }
         let mut used = [false; 1800];
         for &j in centers {
+            match angle::refine_at(g, rows, *s, j) {
+                Ok(true) => continue,
+                Err(dir) => return Some(dir),
+                Ok(false) => {}
+            }
             for k in 1..=9 {
                 for n in [(j * 10 + k) % 1800, (j * 10 + 1800 - k) % 1800] {
                     if std::mem::replace(&mut used[n], true) {
@@ -199,6 +205,7 @@ pub(in crate::rows) fn confirm(
             {
                 continue;
             }
+            // Сохраняем порядок выдачи первого отказа на контрольной сетке.
             for step in -9..=9 {
                 if step == 0 {
                     continue;
@@ -206,11 +213,17 @@ pub(in crate::rows) fn confirm(
                 let dir = at((j as f64 + step as f64 / 10.).rem_euclid(180.));
                 let strip = StripRows::new(rows, g.h, dir.angle_rad, g.settings.diameter_mm);
                 let mut sec = strip.section(g, false);
-                duration.apply(&mut sec);
+                duration.apply(&mut sec, g.settings.concrete_factors);
                 if sec
                     .row_equilibrium(f.angle(dir.angle_rad), &strip.bars, false, None)
                     .is_none()
                 {
+                    return Some(dir);
+                }
+            }
+            // Даже если все углы сетки прошли, проверяем максимум между ними.
+            if center >= 0.98 {
+                if let Err(dir) = angle::refine_at(g, rows, state, j) {
                     return Some(dir);
                 }
             }
@@ -287,6 +300,14 @@ pub(crate) fn governing(
 }
 impl SearchGrid<'_> {
     fn probe(&mut self, s: State, j: usize, rank: bool) -> Result<Option<f64>, usize> {
+        let state = self.equilibrium(s, j)?;
+        Ok(if rank {
+            strain_score(state, self.g.h, &self.strips[j].as_ref().unwrap().0.bars)
+        } else {
+            None
+        })
+    }
+    fn equilibrium(&mut self, s: State, j: usize) -> Result<ndm::State, usize> {
         let a = (j as f64).to_radians();
         let (strip, sec) = self.strips[j].get_or_insert_with(|| {
             let strip = StripRows::new(self.rows, self.g.h, a, self.g.settings.diameter_mm);
@@ -295,17 +316,13 @@ impl SearchGrid<'_> {
         });
         let nm = s.f.angle(a);
         let mut section = *sec;
-        s.duration.apply(&mut section);
+        s.duration
+            .apply(&mut section, self.g.settings.concrete_factors);
         let state = section
             .row_equilibrium(nm, &strip.bars, false, None)
             .ok_or(j)?;
-        Ok(if !rank {
-            None
-        } else {
-            strain_score(state, section.h, &strip.bars)
-        })
+        Ok(state)
     }
-
     fn action(&mut self, s: State, last: Option<usize>) -> Result<usize, usize> {
         self.locate(s, last, None)
     }
@@ -318,9 +335,19 @@ impl SearchGrid<'_> {
         let mut u = [-1.; 180];
         let mut fallback = false;
         let mut best = 0;
-        let mut visit = |j: usize, values: &mut [f64; 180], all: &mut bool| -> Result<(), usize> {
+        let mut cache = [None; 180];
+        let mut visit = |grid: &mut Self,
+                         cache: &mut [Option<ndm::State>; 180],
+                         j: usize,
+                         values: &mut [f64; 180],
+                         all: &mut bool|
+         -> Result<(), usize> {
             if values[j] < 0. {
-                if let Some(value) = self.probe(s, j, true)? {
+                let state = grid.equilibrium(s, j)?;
+                cache[j] = Some(state);
+                if let Some(value) =
+                    strain_score(state, grid.g.h, &grid.strips[j].as_ref().unwrap().0.bars)
+                {
                     values[j] = value;
                     if values[j] > values[best] {
                         best = j;
@@ -334,47 +361,63 @@ impl SearchGrid<'_> {
         };
         // A previous maximum is an extra probe. It never replaces a coarse point.
         if let Some(j) = last {
-            visit(j, &mut u, &mut fallback)?;
+            visit(self, &mut cache, j, &mut u, &mut fallback)?;
         }
         for j in (0..180).step_by(15) {
-            visit(j, &mut u, &mut fallback)?;
+            visit(self, &mut cache, j, &mut u, &mut fallback)?;
         }
-        let candidates = peaks(&u);
+        let mut candidates = peaks(&u);
         if candidates.is_empty() {
             fallback = true;
+        }
+        if angle::early() && !fallback {
+            let mut left = vec![];
+            for j in candidates {
+                if !angle::bracket(self, s, j, &mut u, &mut cache)? {
+                    left.push(j)
+                }
+            }
+            candidates = left;
         }
         if let Some(centers) = targets {
             // Resolve every bracket, keeping secondary peaks as well.
             for j in candidates {
                 for k in (3..=12).step_by(3) {
-                    visit((j + k) % 180, &mut u, &mut fallback)?;
-                    visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                    visit(self, &mut cache, (j + k) % 180, &mut u, &mut fallback)?;
+                    visit(self, &mut cache, (j + 180 - k) % 180, &mut u, &mut fallback)?;
                 }
             }
             for j in (0..180).step_by(3) {
                 let (l, v, r) = (u[(j + 177) % 180], u[j], u[(j + 3) % 180]);
                 if l >= 0. && r >= 0. && v >= l && v >= r && (v > l || v > r) {
                     for k in 1..=2 {
-                        visit((j + k) % 180, &mut u, &mut fallback)?;
-                        visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                        visit(self, &mut cache, (j + k) % 180, &mut u, &mut fallback)?;
+                        visit(self, &mut cache, (j + 180 - k) % 180, &mut u, &mut fallback)?;
                     }
                 }
             }
             if let Some(j) = last {
                 for k in 1..=2 {
-                    visit((j + k) % 180, &mut u, &mut fallback)?;
-                    visit((j + 180 - k) % 180, &mut u, &mut fallback)?;
+                    visit(self, &mut cache, (j + k) % 180, &mut u, &mut fallback)?;
+                    visit(self, &mut cache, (j + 180 - k) % 180, &mut u, &mut fallback)?;
                 }
             }
             if fallback {
                 for j in 0..180 {
-                    visit(j, &mut u, &mut fallback)?;
+                    visit(self, &mut cache, j, &mut u, &mut fallback)?;
                 }
             }
             for j in 0..180 {
                 let (l, v, r) = (u[(j + 179) % 180], u[j], u[(j + 1) % 180]);
                 if l >= 0. && r >= 0. && v >= l && v >= r && (v > l || v > r) {
                     centers.push(j);
+                }
+            }
+            if angle::early() {
+                for j in 0..180 {
+                    if u[j] > u[best] {
+                        best = j
+                    }
                 }
             }
             if !centers.contains(&best) {
@@ -389,11 +432,18 @@ impl SearchGrid<'_> {
                 let start = center;
                 for d in (step..=radius).step_by(step) {
                     for k in [(start + d) % 180, (start + 180 - d) % 180] {
-                        visit(k, &mut u, &mut fallback)?;
+                        visit(self, &mut cache, k, &mut u, &mut fallback)?;
                         if u[k] > u[center] {
                             center = k;
                         }
                     }
+                }
+            }
+        }
+        if angle::early() {
+            for j in 0..180 {
+                if u[j] > u[best] {
+                    best = j
                 }
             }
         }
@@ -468,6 +518,8 @@ mod tests {
         assert_eq!(narrow.combination, 17);
         assert!((134.0..135.0).contains(&narrow.angle_rad.to_degrees()));
         let stronger = s.single_rows([30., 30., 50., 30.]);
+        assert!(!s.trial_direction(&d, &bars, narrow).unwrap());
+        assert!(s.trial_direction(&d, &stronger, narrow).unwrap());
         assert!(tracker.check(&s, &d, &stronger, true).unwrap().is_none());
         assert_eq!(
             tracker

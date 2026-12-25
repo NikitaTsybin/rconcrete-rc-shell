@@ -2,15 +2,55 @@
 use crate::ndm::{Section, State};
 pub type Boundary = (f64, State);
 pub enum Trial {
-    Clear,
+    Clear(State),
     Crack(Boundary),
     Retry,
 }
 
 impl Section {
+    /// На ветви трещинообразования e=β(κ). Находим Nint(κ)=N,
+    /// затем берём Mint для того же состояния. Возвращаем долю момента.
+    pub(crate) fn fixed_n(self, load: [f64; 2], rows: &[(f64, f64)]) -> Option<Boundary> {
+        let target = 1000. * load[0];
+        let at = |q: f64| {
+            let k = -load[1].signum() * q / self.h;
+            let e = self.beta_crack(k);
+            let [n, m] = self.row_nm(e, k, rows, true);
+            (
+                n - target,
+                m,
+                State {
+                    e,
+                    k,
+                    residual: (n - target).abs() / target.abs().max(1000.),
+                },
+            )
+        };
+        let (mut l, mut r) = (0., 0.00365);
+        let (mut fl, mut fr) = (at(l).0, at(r).0);
+        if fl < 0. || fr > 0. {
+            return None;
+        }
+        for _ in 0..50 {
+            let q = (l + (r - l) * fl / (fl - fr)).clamp(l + 0.05 * (r - l), r - 0.05 * (r - l));
+            let (f, m, st) = at(q);
+            if st.residual < 1e-10 {
+                let fraction = m / 1e6 / load[1];
+                return (fraction > 0. && fraction <= 1. + 1e-7).then_some((fraction, st));
+            }
+            if f > 0. {
+                l = q;
+                fl = f;
+            } else {
+                r = q;
+                fr = f;
+            }
+        }
+        None
+    }
     /// Solve at P using a horizontal tensile plateau without the cracking cutoff.
     /// The compression/steel bounds still apply. The tangent of the added plateau is zero.
-    fn trial_state(self, load: [f64; 2], rows: &[(f64, f64)]) -> Option<State> {
+    pub(crate) fn trial_state(self, load: [f64; 2], rows: &[(f64, f64)]) -> Option<State> {
         let h = self.h;
         let b = h * 1000. * self.eb;
         let mut i = [b, 0., b / 12.];
@@ -140,7 +180,7 @@ impl Section {
         // beta_crack(k) is the central strain allowed at this curvature. For
         // full tension it solves max=0.00015-0.00005*min/max at the limit.
         if t.e < self.beta_crack(t.k) - 2e-11 {
-            return Trial::Clear;
+            return Trial::Clear(t);
         }
         if let Some(b) = self.onset(load, rows, t) {
             return Trial::Crack(b);
@@ -189,7 +229,7 @@ mod tests {
                     let load = [scale * n / 1000., scale * m / 1e6];
                     let trial = s.strain_trial(load, &rows);
                     match trial {
-                        Trial::Clear => assert!(scale < 1.),
+                        Trial::Clear(_) => assert!(scale < 1.),
                         Trial::Crack((l, p)) => {
                             assert!(scale >= 1.);
                             assert!((l * scale - 1.).abs() < 1e-8);

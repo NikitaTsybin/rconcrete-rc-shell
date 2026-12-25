@@ -1,5 +1,27 @@
 //! Per-combination angular envelopes and per-design caches.
 use super::*;
+mod gradient;
+impl Shell {
+    /// Независимый от поиска угла обход по обеим ширинам.
+    pub fn dense_widths(&self, d: &[Demand], r: &RowLayout) -> Result<[f64; 3], String> {
+        let (g, raw) = prepare(self, r, d)?;
+        let (cases, _) = actions(&g, &raw, r)?;
+        let angles: Vec<_> = (0..1800).map(|j| (j as f64 / 10.).to_radians()).collect();
+        let mut v = service(&g, &cases, r, &angles, false, CrackLaw::FullTension)?;
+        study::update_max(
+            &mut v,
+            confirm_widths(&g, &cases, r, CrackLaw::FullTension, false)?,
+        );
+        Ok([v.crack_long, v.crack_short, v.utilization])
+    }
+}
+pub(super) struct Trace {
+    pub path: CrackPath,
+    pub lambda: f64,
+    pub pre: ndm::State,
+    pub crc: ndm::State,
+    pub state: ndm::State,
+}
 use std::f64::consts::PI;
 
 pub(super) fn envelope(
@@ -28,6 +50,7 @@ pub(super) fn envelope(
 // distinguish full/long cracking and full/long tension independently.
 #[derive(Clone, Copy)]
 struct Point {
+    gap: [f64; 2],
     angle: f64,
     width: [f64; 2],
     state: u8,
@@ -51,6 +74,7 @@ impl Scan<'_> {
             return Ok(Point { angle, ..*v });
         }
         let mut state = 0;
+        let mut gap = [-1.; 2];
         let r = service_scan(
             self.g,
             std::slice::from_ref(self.case),
@@ -58,7 +82,10 @@ impl Scan<'_> {
             &[a],
             false,
             self.law,
-            |_, _, bits| state = bits,
+            |_, _, bits, v| {
+                state = bits;
+                gap = v
+            },
         )
         .map_err(|message| (a, message))?;
         let width = [
@@ -69,12 +96,14 @@ impl Scan<'_> {
         self.memo.insert(
             a.to_bits(),
             Point {
+                gap,
                 angle,
                 width,
                 state,
             },
         );
         Ok(Point {
+            gap,
             angle,
             width,
             state,
@@ -105,6 +134,7 @@ fn compute_case(
     rows: &RowLayout,
     law: CrackLaw,
     confirm: bool,
+    reject_only: bool,
 ) -> Result<CrackReport, Failure> {
     let mut scan = Scan {
         g,
@@ -114,8 +144,8 @@ fn compute_case(
         best: CrackReport::default(),
         memo: HashMap::new(),
     };
-    scan.refined_widths(confirm)?;
-    if confirm {
+    scan.refined_widths(confirm, reject_only)?;
+    if confirm && !(reject_only && scan.best.utilization > 1. + 1e-8) {
         for a in [case.norm[0], case.long[0]]
             .into_iter()
             .flat_map(Forces::principal_angles)
@@ -133,12 +163,16 @@ pub(super) fn confirm_widths(
     cases: &[Combined],
     rows: &RowLayout,
     law: CrackLaw,
+    reject_only: bool,
 ) -> Result<CrackReport, String> {
     let mut best = CrackReport::default();
     for c in cases {
-        let report = compute_case(g, c, rows, law, true)
+        let report = compute_case(g, c, rows, law, true, reject_only)
             .map_err(|(a, msg)| format!("{} · {} · {:.4}°", msg, c.id, a.to_degrees()))?;
         study::update_max(&mut best, report);
+        if reject_only && best.utilization > 1. + 1e-8 {
+            break;
+        }
     }
     Ok(best)
 }
@@ -150,7 +184,7 @@ use std::collections::HashMap;
 struct Memo {
     long_rows: Option<RowLayout>,
     long_key: (u64, usize),
-    long_values: HashMap<[u64; 3], (Vec<f64>, f64, bool)>,
+    long_values: HashMap<[u64; 3], (Vec<f64>, f64, bool, f64, bool)>,
     cases: HashMap<Vec<u64>, Result<CrackReport, Failure>>,
     stats: [u64; 6],
     last: Option<(u64, f64)>,
@@ -204,7 +238,7 @@ pub(super) fn scan_case(
     }) {
         return r;
     }
-    let r = compute_case(g, c, rows, law, false);
+    let r = compute_case(g, c, rows, law, false, false);
     MEMO.with(|m| {
         if let Some(t) = m.borrow_mut().as_mut() {
             if t.cases.len() >= 16000 {
@@ -300,14 +334,93 @@ fn width_peaks<E>(mut eval: impl FnMut(usize) -> Result<Point, E>) -> Result<Vec
 }
 
 impl Scan<'_> {
-    fn refined_widths(&mut self, confirm: bool) -> Result<(), Failure> {
+    // Локальный максимум деформации может находиться между двумя
+    // нетрещиноватыми направлениями. Ищем его отдельно для S и SL.
+    fn hidden_cracks(&mut self, points: &[Point]) -> Result<(), Failure> {
+        let n = points.len();
+        for j in 0..n {
+            let mut l = points[(j + n - 1) % n];
+            let m = points[j];
+            let mut r = points[(j + 1) % n];
+            if j == 0 {
+                l.angle -= PI
+            }
+            if j + 1 == n {
+                r.angle += PI
+            }
+            for (i, f) in [self.case.norm[0], self.case.long[0]]
+                .into_iter()
+                .enumerate()
+            {
+                if i == 1 && f.n == self.case.norm[0].n && f.m == self.case.norm[0].m {
+                    continue;
+                }
+                let (x, y, z) = (l.gap[i], m.gap[i], r.gap[i]);
+                if y >= 0. || y < -0.00002 || y < x || y < z || (y == x && y == z) {
+                    continue;
+                }
+                let (mut lo, mut hi) = (l.angle, r.angle);
+                let mut slope = gradient::onset_slope(self, f, lo)
+                    .zip(gradient::onset_slope(self, f, hi))
+                    .filter(|(a, b)| *a > 0. && *b < 0.);
+                // При изломе ветви используем параболу по трём имеющимся значениям.
+                let a = m.angle - l.angle;
+                let b = r.angle - m.angle;
+                let offset =
+                    (b * b * (y - x) - a * a * (y - z)) / (2. * (b * (y - x) + a * (y - z)));
+                let mut theta = (m.angle + offset).clamp(lo, hi);
+                for _ in 0..9 {
+                    let p = self.at(theta)?;
+                    let bit = 4 << i;
+                    if p.state & bit != 0 {
+                        self.transition(l, p, bit)?;
+                        self.transition(p, r, bit)?;
+                        for k in 0..2 {
+                            if p.width[k] > 0. {
+                                self.zoom(l, p, r, k)?;
+                            }
+                        }
+                        break;
+                    }
+                    let Some((dl, dr)) = slope else { break };
+                    let Some(d) = gradient::onset_slope(self, f, theta) else {
+                        break;
+                    };
+                    if d.abs() < 1e-12 {
+                        break;
+                    }
+                    if d > 0. {
+                        lo = theta;
+                        slope = Some((d, dr))
+                    } else {
+                        hi = theta;
+                        slope = Some((dl, d))
+                    }
+                    let (u, v) = slope.unwrap();
+                    let next = lo + (hi - lo) * u / (u - v);
+                    if (next - theta).abs() < 1e-9 {
+                        break;
+                    }
+                    theta = next;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn refined_widths(&mut self, confirm: bool, reject_only: bool) -> Result<(), Failure> {
         let points = if confirm {
-            (0..180)
-                .map(|j| self.at((j as f64).to_radians()))
-                .collect::<Result<Vec<_>, _>>()?
+            let mut out = Vec::with_capacity(180);
+            for j in 0..180 {
+                out.push(self.at((j as f64).to_radians())?);
+                if reject_only && self.best.utilization > 1. + 1e-8 {
+                    return Ok(());
+                }
+            }
+            out
         } else {
             width_peaks(|j| self.at((j as f64).to_radians()))?
         };
+        self.hidden_cracks(&points)?;
         let n = points.len();
         let top = [
             self.best.crack_long / self.g.settings.acrcl,
@@ -325,6 +438,13 @@ impl Scan<'_> {
             let diff = m.state ^ r.state;
             if diff == 0 {
                 continue;
+            }
+            // При переходе между осевым трещинообразованием и изгибом
+            // равновесие при Ncrc может исчезнуть ещё до максимума ширины.
+            for flag in [16, 32] {
+                if diff & flag != 0 {
+                    self.transition(m, r, flag)?;
+                }
             }
             if !(0..2).any(|k| {
                 m.width[k].max(r.width[k]) > 0.
@@ -360,6 +480,9 @@ impl Scan<'_> {
         Ok(())
     }
     fn zoom(&mut self, mut l: Point, mut m: Point, mut r: Point, k: usize) -> Result<(), Failure> {
+        if gradient::stationary(self, l, m, r, k)? {
+            return Ok(());
+        }
         // Retain every evaluation in the envelope, including wrap-around.
         let tol = if m.width[k] > 0.90 {
             1.0e-6_f64
@@ -399,6 +522,7 @@ mod refine_tests {
                 (h - 0.09 * d.min(180 - d) as f64).max(0.)
             };
             Ok::<_, ()>(Point {
+                gap: [-1.; 2],
                 angle: (i as f64).to_radians(),
                 width: [hill(46, 0.96).max(hill(62, 1.02)), hill(179, 0.93)],
                 state: 0,
@@ -412,6 +536,7 @@ mod refine_tests {
     fn a_change_of_state_requires_interior_checks_on_both_sides() {
         let points = width_peaks(|i| {
             Ok::<_, ()>(Point {
+                gap: [-1.; 2],
                 angle: i as f64,
                 width: [0.3, 0.2],
                 state: u8::from(i >= 12),
@@ -455,6 +580,10 @@ pub(super) fn around(
         return None;
     }
     let mut m = p[strongest];
+    let k = usize::from(m.width[1] > m.width[0]);
+    if gradient::stationary(&mut scan, p[strongest - 1], m, p[strongest + 1], k).ok()? {
+        return Some(scan.best.utilization);
+    }
     let mut step = 1_f64.to_radians();
     for _ in 0..14 {
         step *= 0.5;
@@ -471,13 +600,13 @@ pub(super) fn around(
 
 // One layout at a time in the existing per-element cache. Key by the exact
 // projected force pair and strip angle. Never cache failures or short width.
-pub(super) fn long_width<F: FnOnce() -> Result<(Vec<f64>, f64, bool), String>>(
+pub(super) fn long_width<F: FnOnce() -> Result<(Vec<f64>, f64, bool, f64, bool), String>>(
     rows: &RowLayout,
     law: CrackLaw,
     angle: f64,
     force: [f64; 2],
     calc: F,
-) -> Result<(Vec<f64>, f64, bool), String> {
+) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
     MEMO.with(|cell| {
         let mut b = cell.borrow_mut();
         let Some(m) = b.as_mut() else {
@@ -516,7 +645,7 @@ fn separate_long_widths_by_layout_angle_and_actions() {
         let at = |q: &RowLayout, a, n| {
             long_width(q, CrackLaw::FullTension, a, [n, 2.], || {
                 count.set(count.get() + 1);
-                Ok((vec![count.get() as f64], 0., false))
+                Ok((vec![count.get() as f64], 0., false, -1., false))
             })
             .unwrap()
             .0[0]

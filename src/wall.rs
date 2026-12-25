@@ -62,7 +62,7 @@ impl Section {
                 if n <= 1e-8 {
                     continue;
                 }
-                let both = f.m[1].abs() <= 1e-9;
+                let both = w.both_signs(g, f);
                 if both {
                     reverse[k] = Some(f);
                 }

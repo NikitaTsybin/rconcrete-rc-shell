@@ -13,7 +13,7 @@ fn assert_dense(shell: &Shell, design: &[Demand], service_load: &[Demand], rows:
         for a in angles.iter().copied().chain(f.principal_angles()) {
             let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
             let mut section = strip.section(&g, false);
-            duration.apply(&mut section);
+            duration.apply(&mut section, g.settings.concrete_factors);
             assert!(
                 section
                     .row_equilibrium(f.angle(a), &strip.bars, false, None)

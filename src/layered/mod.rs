@@ -1,6 +1,6 @@
 //! Проверка сечения слоистой оболочки с заданными физическими рядами.
 pub use crate::{BarRow, Demand, Forces as Load, RowLayout, Settings, Shell};
-use crate::{CONCRETE, STEEL};
+use crate::{CrackPath, CONCRETE, STEEL};
 mod design;
 mod jacobian;
 mod service_gradient;
@@ -183,8 +183,18 @@ impl Section {
         let (_, rb, eb, ser, rt) = CONCRETE[self.settings.concrete];
         let (_, rs, rsc, s) = STEEL[self.settings.steel];
         let (rb, rbt, rs, rsc) = match stage {
-            Stage::Design => (rb, 0., rs, rsc),
-            Stage::Sustained => (0.9 * rb, 0., rs, rs.min(500.)),
+            Stage::Design => (
+                rb * self.settings.concrete_factors.multipliers(false)[0],
+                0.,
+                rs,
+                rsc,
+            ),
+            Stage::Sustained => (
+                rb * self.settings.concrete_factors.multipliers(true)[0],
+                0.,
+                rs,
+                rs.min(500.),
+            ),
             Stage::Before => (ser, rt, s, s),
             Stage::Cracked => (ser, 0., s, s),
         };

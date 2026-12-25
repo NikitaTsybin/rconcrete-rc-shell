@@ -7,6 +7,7 @@ pub mod ndm;
 mod table;
 pub use rows::{DesignMethod, WoodLimit, WoodRule};
 mod rows;
+pub use rows::review::Review;
 mod section;
 mod wall;
 pub use rows::{Background, BarRow, RowDesign, RowLayout};
@@ -51,7 +52,7 @@ pub const CONCRETE: [(&str, f64, f64, f64, f64); 10] = [
     ("B60", 33., 39500., 43., 2.75),
 ];
 pub const STEEL: [(&str, f64, f64, f64); 2] =
-    [("A500", 435., 400., 500.), ("A400", 340., 340., 400.)];
+    [("A500", 435., 400., 500.), ("A400", 340., 340., 390.)];
 /// Способ учёта случайного эксцентриситета при сжатии вдоль Y.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WallEccentricity {
@@ -73,10 +74,78 @@ impl WallEccentricity {
     }
 }
 
+/// Путь нагружения для напряжений в момент образования трещины.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CrackPath {
+    #[default]
+    Proportional,
+    /// Сначала мембранная нагрузка, затем моменты при постоянной мембранной нагрузке.
+    FixedN,
+}
+/// Коэффициенты условий работы для первой группы. Сервисные диаграммы не меняются.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConcreteFactors {
+    pub gamma_b1_short: f64,
+    pub gamma_b1_long: f64,
+    /// 0,85 при вертикальном бетонировании слоем выше 1,5 м.
+    pub gamma_b3: f64,
+    pub additional_rb: f64,
+    pub additional_rbt: f64,
+}
+impl Default for ConcreteFactors {
+    fn default() -> Self {
+        Self {
+            gamma_b1_short: 1.,
+            gamma_b1_long: 0.9,
+            gamma_b3: 1.,
+            additional_rb: 1.,
+            additional_rbt: 1.,
+        }
+    }
+}
+impl ConcreteFactors {
+    /// Множители для Rb и Rbt. В ПС1 растянутый бетон отключён.
+    pub fn multipliers(self, sustained: bool) -> [f64; 2] {
+        let duration = if sustained {
+            self.gamma_b1_long
+        } else {
+            self.gamma_b1_short
+        };
+        [
+            duration * self.gamma_b3 * self.additional_rb,
+            duration * self.additional_rbt,
+        ]
+    }
+    fn validate(self) -> Result<(), String> {
+        if [
+            self.gamma_b1_short,
+            self.gamma_b1_long,
+            self.gamma_b3,
+            self.additional_rb,
+            self.additional_rbt,
+        ]
+        .into_iter()
+        .chain(self.multipliers(true))
+        .chain(self.multipliers(false))
+        .any(|x| !x.is_finite() || x <= 0. || !(100. * x).is_finite())
+        {
+            return Err("Проверьте коэффициенты условий работы бетона".into());
+        }
+        Ok(())
+    }
+}
+/// Диаметр ограничен диапазоном входных стержней. На границе Ø40
+/// округление отношения площади к периметру может дать 40 + 1 ulp.
+fn equivalent_diameter(area: f64, perimeter: f64) -> f64 {
+    (area / perimeter).clamp(6., 40.)
+}
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub concrete: usize,
+    pub concrete_factors: ConcreteFactors,
+    pub crack_path: CrackPath,
     pub steel: usize,
     pub asbx: f64,
     pub asby: f64,
@@ -97,6 +166,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             concrete: 2,
+            concrete_factors: ConcreteFactors::default(),
+            crack_path: CrackPath::default(),
             steel: 0,
             asbx: 35.,
             asby: 45.,
@@ -117,6 +188,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn validate_source(self) -> Result<(), String> {
+        self.concrete_factors.validate()?;
         if self.concrete >= CONCRETE.len()
             || self.steel >= STEEL.len()
             || [self.asbx, self.asby, self.astx, self.asty]
@@ -146,6 +218,7 @@ impl Settings {
         Ok(())
     }
     pub fn validate(self, h: f64) -> Result<(), String> {
+        self.concrete_factors.validate()?;
         if self.concrete >= CONCRETE.len()
             || self.steel >= STEEL.len()
             || !h.is_finite()
@@ -249,6 +322,15 @@ pub struct Wall {
     pub effective_m: f64,
 }
 impl Wall {
+    fn accidental(self, h_mm: f64) -> f64 {
+        (self.height_m / 600.).max(h_mm / 30000.).max(0.010)
+    }
+    fn both_signs(self, g: &Group, f: Forces) -> bool {
+        f.m[1].abs() <= 1e-9
+            || (g.settings.wall_eccentricity == WallEccentricity::Minimum
+                && f.m[1].abs() < -f.n[1] * self.accidental(g.h))
+    }
+
     fn moments(
         self,
         group: &Group,
@@ -283,8 +365,9 @@ impl Wall {
             Ok(m0 / (1. - n / critical))
         };
         let mut adjusted = full;
-        adjusted.m[1] = amplified(if moment < -1e-9 { -1. } else { 1. })?;
-        let reverse = if moment.abs() <= 1e-9 {
+        let both = self.both_signs(group, full);
+        adjusted.m[1] = amplified(if !both && moment < 0. { -1. } else { 1. })?;
+        let reverse = if both {
             let mut other = adjusted;
             other.m[1] = amplified(-1.)?;
             Some(other)
@@ -305,7 +388,7 @@ impl Wall {
     ) -> (f64, f64) {
         let n = -full.n[1];
         let thickness = group.h / 1000.;
-        let accidental = (self.height_m / 600.).max(thickness / 30.).max(0.010);
+        let accidental = self.accidental(group.h);
         let moment = full.m[1];
         let policy = group.settings.wall_eccentricity;
         let magnitude = policy.magnitude(moment, n, accidental);
@@ -321,7 +404,7 @@ impl Wall {
         };
         let arm = (group.h * 0.5 - cover) / 1000.;
         let long_y = if long.n[1] < 0. {
-            let sign = if long.m[1].abs() <= 1e-9 {
+            let sign = if self.both_signs(group, long) {
                 direction
             } else {
                 long.m[1].signum()
@@ -471,15 +554,8 @@ enum Duration {
     Sustained,
 }
 impl Duration {
-    fn concrete_factor(self) -> f64 {
-        match self {
-            Self::Short => 1.,
-            Self::Sustained => 0.9,
-        }
-    }
-    // Только первая группа. Передаётся исходное расчётное сечение полосы.
-    fn apply(self, section: &mut ndm::Section) {
-        section.rb *= self.concrete_factor();
+    fn apply(self, section: &mut ndm::Section, factors: ConcreteFactors) {
+        section.rb *= factors.multipliers(self == Self::Sustained)[0];
         if self == Self::Sustained {
             // СП 63.13330.2018, табл. 6.14 для поддерживаемых А400 и А500.
             section.rsc = section.rs.min(500.);
@@ -489,7 +565,7 @@ impl Duration {
 #[test]
 fn steel_compression_depends_on_design_duration() {
     for (steel, rs, short, long, service) in
-        [(0, 435., 400., 435., 500.), (1, 340., 340., 340., 400.)]
+        [(0, 435., 400., 435., 500.), (1, 340., 340., 340., 390.)]
     {
         let settings = Settings {
             steel,
@@ -501,7 +577,7 @@ fn steel_compression_depends_on_design_duration() {
             (Duration::Sustained, long, 0.9),
         ] {
             let mut q = original;
-            duration.apply(&mut q);
+            duration.apply(&mut q, settings.concrete_factors);
             assert_eq!(q.rb, original.rb * ratio);
             assert_eq!(q.rs, rs);
             assert_eq!(q.steel(-0.0025), -rsc);
@@ -1489,7 +1565,7 @@ mod tests {
         ] {
             let (areas, cover) = directional(cell.areas, Settings::default(), 0.);
             let mut section = Settings::default().section(200., cover[0], cover[1], false);
-            duration.apply(&mut section);
+            duration.apply(&mut section, ConcreteFactors::default());
             assert!(section.equilibrium(load, areas, false, None).is_some());
         }
     }

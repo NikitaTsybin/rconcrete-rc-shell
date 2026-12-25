@@ -344,7 +344,7 @@ impl Section {
                 let step_e = (-d * f[0] + b * f[1]) / det;
                 let step_t = (c * f[0] - a * f[1]) / det;
                 let mut accepted = false;
-                for alpha in [1.0, 0.5, 0.25] {
+                for alpha in [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625] {
                     let en = e + alpha * step_e;
                     let kn = k + alpha * step_t / half;
                     let [lo, hi] = self.bounds(kn, tension);

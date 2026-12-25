@@ -33,7 +33,15 @@ impl Section {
         let Some(c) = crack else {
             return Some(grad);
         };
-        let goal = std::array::from_fn(|i| if i < 3 { load.n[i] } else { load.m[i - 3] });
+        let goal = std::array::from_fn(|i| {
+            if c.path == CrackPath::FixedN && (i < 3) != c.axial_only {
+                0.
+            } else if i < 3 {
+                load.n[i]
+            } else {
+                load.m[i - 3]
+            }
+        });
         let (mut before, db) = self.partials(c.before.q, Stage::Before, goal)?;
         let (mut after, da) = self.partials(c.after.q, Stage::Cracked, goal)?;
         let (full, _) = self.partials(applied, Stage::Cracked, [0.; 6])?;
