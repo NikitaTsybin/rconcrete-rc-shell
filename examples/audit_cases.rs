@@ -52,6 +52,9 @@ fn main() {
         st.asby = rows[2][0].cover_mm;
         st.asty = rows[3][0].cover_mm;
         st.diameter_mm = rows[0][0].diameter_mm.unwrap();
+        if c["eccentricity"] == "add" {
+            st.wall_eccentricity = rconcrete_rc_shell::WallEccentricity::Add;
+        }
         let shell = if let Some(w) = c["wall"].as_array() {
             Shell::wall(h, st, w[0].as_f64().unwrap(), w[1].as_f64().unwrap())
         } else {

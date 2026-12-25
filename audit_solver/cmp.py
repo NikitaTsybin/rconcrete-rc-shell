@@ -13,7 +13,7 @@ for c,r in zip(cs,rs):
         o['lam']=lam
         if c.get('wall'):
             E=[(F['eta'],F['ncr'],F['m'][1]) for L in A for F in L if 'eta' in F];w=r.get('wall') or []
-            o['wd']=max([abs(x[0]/y['eta']-1)+abs(x[1]/y['ncr_kn_m']-1)+abs(x[2]/y['my_kn_m_per_m']-1) for x,y in zip(E,w)]+[9*(len(E)!=len(w))])
+            o['wd']=max([abs(x[0]/y['eta']-1)+abs(x[1]/y['ncr_kn_m']-1)+abs(x[2]-y['my_kn_m_per_m'])/max(1.,abs(x[2])) for x,y in zip(E,w)]+[9*(len(E)!=len(w))])
     s=C.service(c['s'],c['sl']);o['sv']=[float(s[0]),float(s[1]),float(s[2]),bool(s[3]),float(s[4]),float(s[5])]
     o['r']={k:r.get(k) for k in('err','strength','cr','cerr','passed','same','wc','wv','t')}
     out.write(json.dumps(o)+'\n')

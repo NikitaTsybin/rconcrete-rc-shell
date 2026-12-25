@@ -36,12 +36,17 @@ fn main() -> Result<(), String> {
     println!("Полосы, см²/м  {:.3?}", strip.verification.areas);
     println!("Предупреждения  {:?}", strip.verification.warnings);
 
-    // Для диагностики достаточно этого вызова. Исходная раскладка не меняется.
-    if let Some(failure) = shell.check_layered_strength_rows(&demands, &strip.rows)? {
-        println!("Не прошла слоистая проверка ПС1  {failure:?}");
-        // Добор выполняется только по отдельному запросу.
-        let result = shell.supplement_layered_strength(&demands, &strip.rows, &limits, bg)?;
-        println!("С добором, см²/м  {:.3?}", result.verification.areas);
-    }
+    // Один слоистый контроль. При неизменных площадях сохраняем отчёт
+    // исходного подбора, включая его разделение на прочность и добор.
+    let change = shell.supplement_layered_strength_if_needed(
+        &demands,
+        &strip.rows,
+        &limits,
+        bg,
+        DesignMethod::Combined,
+    )?;
+    println!("Потребовался добор: {}", change.is_some());
+    let result = change.unwrap_or(strip);
+    println!("Итог, см²/м  {:.3?}", result.verification.areas);
     Ok(())
 }

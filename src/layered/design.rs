@@ -226,7 +226,9 @@ impl Search<'_> {
         for _ in 0..24 {
             iterations += 1;
             let (next, ids) = self.predict(a, &u)?;
-            if next == a {
+            // Прогноз по упругой стали может завысить требуемую площадь.
+            // На пределе всех групп допустимость решает полная проверка ПС1 ниже.
+            if next == a || a == self.max {
                 break;
             }
             for i in ids.into_iter().flatten() {
@@ -281,8 +283,33 @@ impl Search<'_> {
                 }
             }
         }
-        let candidate = self.joint_strength(best, &active, &u);
-        let trial = self.finish(candidate, &u, iterations);
+        let (candidate, search) = self.joint_strength(best, &active, &u);
+        let original = self.finish_candidates(candidate, best, &u, iterations);
+        let alternate =
+            search.and_then(|s| self.refine_if_needed(best, candidate, &u, s, original.is_err()));
+        // ПС2 может изменить порядок вариантов по расходу. Сравниваем
+        // готовые раскладки, сохраняя свой минимум ПС1 для каждой.
+        if let Some(b) = alternate {
+            if let Ok(other) = self.finish(b, &u, iterations) {
+                if original
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|d| refined::sum(&other) < refined::sum(d) - 1e-6)
+                {
+                    return Ok(other);
+                }
+            }
+        }
+        original
+    }
+    fn finish_candidates(
+        &self,
+        candidate: Areas,
+        best: Areas,
+        u: &[usize],
+        iterations: usize,
+    ) -> Result<Design, String> {
+        let trial = self.finish(candidate, u, iterations);
         // Добор может только увеличивать площади. Пока новый итог не больше
         // исходной прочности, исходная раскладка заведомо не выиграет.
         let total = |d: &Design| d.rows.iter().flatten().map(|b| b.area_cm2).sum::<f64>();
@@ -293,7 +320,7 @@ impl Search<'_> {
         {
             return trial;
         }
-        let reserve = self.finish(best, &u, iterations);
+        let reserve = self.finish(best, u, iterations);
         match (trial, reserve) {
             (Ok(a), Ok(b)) => Ok(if total(&b) < total(&a) - 1e-9 { b } else { a }),
             (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),

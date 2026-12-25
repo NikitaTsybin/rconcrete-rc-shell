@@ -54,9 +54,27 @@ fn opt_in_check_preserves_the_strip_result() {
     let a = p.design(&d).unwrap();
     assert!(a.verified && p.check_layered_strength(&d, a.areas).unwrap().is_some());
     let repaired = p
-        .supplement_layered_strength(&d, &r.rows, &lim, [None; 4])
+        .supplement_layered_strength_if_needed(&d, &r.rows, &lim, [None; 4], DesignMethod::Combined)
+        .unwrap()
+        .expect("требуется увеличение площадей");
+    assert_ne!(repaired.rows, r.rows);
+    let unchanged = p
+        .supplement_layered_strength_if_needed(
+            &d,
+            &repaired.rows,
+            &lim,
+            [None; 4],
+            DesignMethod::Combined,
+        )
         .unwrap();
+    assert!(unchanged.is_none());
+    let repaired = unchanged.unwrap_or(repaired);
     assert!(repaired.verification.passed());
+    assert!(p
+        .wood_limit(&d, &repaired.rows, WoodRule::Variable)
+        .unwrap()
+        .unwrap()
+        .passed());
     assert!(p
         .check_layered_strength_rows(&d, &repaired.rows)
         .unwrap()
@@ -173,7 +191,7 @@ fn add_checks_both_directions_even_for_small_signed_moments() {
     }
     assert_eq!(
         w.check(&demand(24.), [20.; 4]).unwrap().wall_effects.len(),
-        2
+        4
     );
 }
 

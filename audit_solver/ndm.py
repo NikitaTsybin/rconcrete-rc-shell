@@ -338,7 +338,7 @@ def princ(F):
         if t[2] or t[0]!=t[1]:
             a=.5*np.arctan2(2*t[2],t[0]-t[1]);r+=[a%np.pi,(a+np.pi/2)%np.pi]
     return np.array(r)
-def amplify(c,F,Fl,kind):
+def amplify(c,F,Fl,kind,*,trace=None):
     """8.1.7 + 8.1.15 wall strip along Y; returns list of tensors (both signs for indeterminate direction) or None if N>=Ncr"""
     N=-F['n'][1]
     if N<=0 or not c.get('wall'):return [F]
@@ -347,15 +347,22 @@ def amplify(c,F,Fl,kind):
         if not EXPERIMENT:
             return abs(moment)<1e-9
         return abs(moment)<=1e-9 or abs(moment)<compression*ea
-    for sg in ((1,-1) if both(M,N) else (np.sign(M),)):
-        M0=max(abs(M),N*ea);r=c['rows'][2 if sg>0 else 3][0][0]/1e3;arm=h/2-r
+    add=c.get('eccentricity')=='add'
+    for branch in ((1,-1) if add or both(M,N) else (np.sign(M),)):
+        moment=M+branch*N*ea if add else branch*max(abs(M),N*ea)
+        M0=abs(moment)
+        sg=np.sign(moment) if moment else branch
+        r=c['rows'][2 if sg>0 else 3][0][0]/1e3;arm=h/2-r
         Nl=-Fl['n'][1];Ml=Fl['m'][1]
-        if Nl>0: Ml=(sg if both(Ml,Nl) else np.sign(Ml))*max(abs(Ml),Nl*ea)
+        if Nl>0:
+            Ml=Ml+branch*Nl*ea if add else (branch if both(Ml,Nl) else np.sign(Ml))*max(abs(Ml),Nl*ea)
         m1=M0+N*arm;ml=sg*Ml+Nl*arm
         ph=1+min(max(ml/m1,0),1);de=min(max(M0/N/h,.15),1.5)
         Is=sum(x[1]*1e-4*(h/2-x[0]/1e3)**2 for g in(2,3) for x in c['rows'][g]);I=h**3/12
         D=.15/(ph*(.3+de))*CON[c['concrete']][1]*1e3*(I-Is)+.7*2e8*Is
         Nc=np.pi**2*D/L0**2
+        if trace is not None:
+            trace.append((kind, int(branch), N, Nc))
         if N>=Nc:return None
         eta=1/(1-N/Nc);out.append(dict(n=list(F['n']),m=[F['m'][0],sg*M0*eta,F['m'][2]],eta=eta,ncr=Nc,D=D))
     return out

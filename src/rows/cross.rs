@@ -74,7 +74,9 @@ impl Shell {
 
     /// Явный добор после полосового подбора. Исходные ряды задают нижнюю
     /// границу. Используйте те же вместимости и фон, что и при подборе.
-    /// Возвращаются только раскладки, прошедшие повторный контроль.
+    /// Если есть готовый отчёт, используйте [Self::supplement_layered_strength_if_needed].
+    /// По умолчанию подтверждаем Combined, включая Вуда с переменным K.
+    /// Для другого исходного метода используйте supplement_layered_strength_with_method.
     pub fn supplement_layered_strength(
         &self,
         d: &[Demand],
@@ -82,30 +84,106 @@ impl Shell {
         limits: &RowLayout,
         bg: [Option<Background>; 4],
     ) -> Result<RowDesign, String> {
-        let fail = self.check_layered_strength_rows(d, rows)?;
-        let (strength, rows) = if fail.is_none() {
-            (rows.clone(), rows.clone())
-        } else {
-            let added =
-                layered::design_above(*self, d, limits, bg, totals(rows)).or_else(|primary| {
-                    // Нижняя граница влияет и на начальное приближение.
-                    // Пробуем независимый старт. Принимаем его только при
-                    // сохранении каждого исходного ряда уже на стадии ПС1.
-                    let retry = layered::design(*self, d, limits, bg)
-                        .map_err(|other| format!("{primary}. Независимый старт: {other}"))?;
-                    Self::require_strength_rows(rows, &retry.strength).map_err(|_| primary)?;
-                    Ok::<_, String>(retry)
-                })?;
-            Self::require_strength_rows(rows, &added.strength)?;
-            Self::require_strength_rows(&added.strength, &added.rows)?;
-            if self.check_layered_strength_rows(d, &added.rows)?.is_some() {
-                return Err("Не подтверждена слоистая прочность после добора".into());
-            }
-            (added.strength, added.rows)
-        };
+        self.supplement_layered_strength_with_method(d, rows, limits, bg, DesignMethod::Combined)
+    }
+
+    /// Ограничения исходного метода сохраняются и после слоистого добора.
+    /// Для Angular дополнительных условий Вуда нет. Проверка полосами
+    /// по прочности и трещинам остаётся обязательной во всех режимах.
+    pub fn supplement_layered_strength_with_method(
+        &self,
+        d: &[Demand],
+        rows: &RowLayout,
+        limits: &RowLayout,
+        bg: [Option<Background>; 4],
+        method: DesignMethod,
+    ) -> Result<RowDesign, String> {
+        // Произвольные ряды не содержат исходного отчёта. Если добора
+        // не было, для выдачи RowDesign нужна первичная проверка полос.
+        match self.supplement_layered_strength_if_needed(d, rows, limits, bg, method)? {
+            Some(result) => Ok(result),
+            None => self.verify_supplement(d, rows.clone(), rows.clone(), method),
+        }
+    }
+
+    /// Для уже проверенной раскладки из полосового подбора. Передайте те же
+    /// сечение, нагрузки, ряды, ограничения, фон и метод, что и при подборе.
+    /// None означает только прохождение дополнительного контроля слоистой
+    /// прочности. Сохраните исходный RowDesign вместе с разделением ПС1/ПС2.
+    /// Some содержит изменённые площади и новый отчёт по всем проверкам.
+    pub fn supplement_layered_strength_if_needed(
+        &self,
+        d: &[Demand],
+        rows: &RowLayout,
+        limits: &RowLayout,
+        bg: [Option<Background>; 4],
+        method: DesignMethod,
+    ) -> Result<Option<RowDesign>, String> {
+        if self.check_layered_strength_rows(d, rows)?.is_none() {
+            return Ok(None);
+        }
+        let added =
+            layered::design_above(*self, d, limits, bg, totals(rows)).or_else(|primary| {
+                // Нижняя граница влияет и на начальное приближение.
+                // Пробуем независимый старт. Принимаем его только при
+                // сохранении каждого исходного ряда уже на стадии ПС1.
+                let retry = layered::design(*self, d, limits, bg)
+                    .map_err(|other| format!("{primary}. Независимый старт: {other}"))?;
+                Self::require_strength_rows(rows, &retry.strength).map_err(|_| primary)?;
+                Ok::<_, String>(retry)
+            })?;
+        Self::require_strength_rows(rows, &added.strength)?;
+        Self::require_strength_rows(&added.strength, &added.rows)?;
+        // Если исходная проверка не прошла, без реального прироста
+        // площади нельзя считать её устранённой.
+        let increased = added.rows.iter().zip(rows).any(|(after, before)| {
+            after
+                .iter()
+                .enumerate()
+                .any(|(j, r)| r.area_cm2 > before.get(j).map_or(0., |prev| prev.area_cm2))
+        });
+        if !increased {
+            return Err("Не подтверждена слоистая прочность, площади не увеличились".into());
+        }
+        if self.check_layered_strength_rows(d, &added.rows)?.is_some() {
+            return Err("Не подтверждена слоистая прочность после добора".into());
+        }
+        self.verify_supplement(d, added.strength, added.rows, method)
+            .map(Some)
+    }
+
+    fn verify_supplement(
+        &self,
+        d: &[Demand],
+        strength: RowLayout,
+        rows: RowLayout,
+        method: DesignMethod,
+    ) -> Result<RowDesign, String> {
         let verification = self.check_rows(d, &rows)?;
         if !verification.passed() {
             return Err("После добора не подтверждена проверка по полосам".into());
+        }
+        let rule = match method {
+            DesignMethod::Angular => None,
+            DesignMethod::Classic => Some(WoodRule::Classic),
+            DesignMethod::Variable | DesignMethod::Combined => Some(WoodRule::Variable),
+        };
+        if let Some(rule) = rule {
+            if let Some(hit) = self.wood_limit(d, &rows, rule)?.filter(|v| !v.passed()) {
+                let kind = match rule {
+                    WoodRule::Classic => "Вуд",
+                    WoodRule::Variable => "Вуд K",
+                };
+                let duration = if hit.sustained {
+                    "длительное"
+                } else {
+                    "полное"
+                };
+                return Err(format!(
+                    "{kind}: не подтверждена итоговая прочность, сочетание {}, {duration}, знак {}",
+                    hit.combination, hit.sign
+                ));
+            }
         }
         Ok(RowDesign {
             strength,

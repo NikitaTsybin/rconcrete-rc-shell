@@ -59,18 +59,17 @@ pub enum WallEccentricity {
     /// Статически неопределимая система. Ограничиваем эксцентриситет снизу.
     #[default]
     Minimum,
-    /// Статически определимая система. Увеличиваем модуль эксцентриситета.
+    /// Проверяем оба знака добавочного эксцентриситета при сжатии.
     Add,
     /// Случайный эксцентриситет уже включён в переданные моменты.
     Included,
 }
 impl WallEccentricity {
-    fn magnitude(self, moment: f64, n: f64, accidental: f64, direction: f64) -> f64 {
+    fn signed_moment(self, moment: f64, n: f64, accidental: f64, direction: f64) -> f64 {
         match self {
-            Self::Minimum => moment.abs().max(n * accidental),
-            // При малом My проверяются My + N·ea и My − N·ea.
-            Self::Add => (moment + direction * n * accidental).abs(),
-            Self::Included => moment.abs(),
+            Self::Minimum => direction * moment.abs().max(n * accidental),
+            Self::Add => moment + direction * n * accidental,
+            Self::Included => moment,
         }
     }
 }
@@ -339,8 +338,9 @@ impl Wall {
         (self.height_m / 600.).max(h_mm / 30000.).max(0.010)
     }
     fn both_signs(self, g: &Group, f: Forces) -> bool {
-        f.m[1].abs() <= 1e-9
-            || (g.settings.wall_eccentricity != WallEccentricity::Included
+        g.settings.wall_eccentricity == WallEccentricity::Add
+            || f.m[1].abs() <= 1e-9
+            || (g.settings.wall_eccentricity == WallEccentricity::Minimum
                 && f.m[1].abs() < -f.n[1] * self.accidental(g.h))
     }
 
@@ -404,13 +404,16 @@ impl Wall {
         let accidental = self.accidental(group.h);
         let moment = full.m[1];
         let policy = group.settings.wall_eccentricity;
-        let magnitude = policy.magnitude(moment, n, accidental, direction);
-        let eccentricity = magnitude / n;
-
+        // В Add знак добавки согласован для полной и длительной частей.
+        // Грань и плечо определяет знак уже полученного момента.
+        let m0 = policy.signed_moment(moment, n, accidental, direction);
         if tangent {
-            return (direction * magnitude, 0.);
+            return (m0, 0.);
         }
-        let cover = if direction > 0. {
+        let magnitude = m0.abs();
+        let eccentricity = magnitude / n;
+        let bending = if m0 == 0. { direction } else { m0.signum() };
+        let cover = if bending > 0. {
             group.settings.asby
         } else {
             group.settings.asty
@@ -422,16 +425,16 @@ impl Wall {
             } else {
                 long.m[1].signum()
             };
-            sign * policy.magnitude(long.m[1], -long.n[1], accidental, sign)
+            policy.signed_moment(long.m[1], -long.n[1], accidental, sign)
         } else {
             long.m[1]
         };
-        let long_moment = direction * long_y - long.n[1] * arm;
+        let long_moment = bending * long_y - long.n[1] * arm;
         let phi = 1. + (long_moment / (magnitude + n * arm)).clamp(0., 1.);
         let delta = (eccentricity / thickness).clamp(0.15, 1.5);
         let eb = CONCRETE[group.settings.concrete].2 * 1000.;
         let d = 0.15 / (phi * (0.3 + delta)) * eb * thickness.powi(3) / 12.;
-        (direction * magnitude, d)
+        (m0, d)
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

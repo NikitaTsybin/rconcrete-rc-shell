@@ -56,6 +56,20 @@ struct Case {
     k: usize,
     q: State,
 }
+pub(super) struct Refinement {
+    cases: Vec<Case>,
+    last_trial_sum: f64,
+}
+
+impl Refinement {
+    // Порог относится только к экономии площади (см²/м).
+    // Допуски проверок прочности и трещин остаются прежними.
+    fn needed(&self, accepted: Areas, failed: bool) -> bool {
+        const GAP: f64 = 0.05;
+        failed || sum(accepted) - self.last_trial_sum > GAP
+    }
+}
+
 fn stage(k: usize) -> Stage {
     if k % 2 == 0 {
         Stage::Design
@@ -271,17 +285,126 @@ impl Search<'_> {
             x
         })
     }
-    pub(super) fn joint_strength(&self, base: Areas, active: &[usize], all: &[usize]) -> Areas {
+    // Повторная попытка из допустимой точки. Касательные из неудачных
+    // проб сохраняем в координатах приращений относительно лучшей точки.
+    // Это локальная аппроксимация. Допустимость решает только НДМ.
+    fn redistribute(&self, base: Areas, mut cases: Vec<Case>, incumbent: Areas) -> Areas {
+        let scale = sum(base) * 0.12;
+        let mut radius = scale;
+        let mut a = base;
+        let mut best = base;
+        let mut planes = Cuts::default();
+        // При повторном уменьшении радиуса состояние то же самое.
+        // Производные и ограничения для него собираем один раз.
+        let mut refresh = true;
+        for _ in 0..48 {
+            let (lo, hi, _) = self.bounds(best);
+            if refresh {
+                let Ok(s) = self.section(a) else { break };
+                let at = self.bounds(a).2;
+                let start = planes.0.len();
+                for &c in &cases {
+                    let Some(dq) = self.sensitivity(&s, c, a, at) else {
+                        return best;
+                    };
+                    constraints(&s, c, dq, &mut planes);
+                }
+                // Линеаризация в пробной точке не должна отсечь уже
+                // подтверждённое решение, даже при смене ветви диаграммы.
+                let offset = from_fn(|j| a[j] - best[j]);
+                for (g, b, _) in &mut planes.0[start..] {
+                    *b = (*b + dot(*g, offset)).max(0.);
+                }
+            }
+            // Внутри текущего радиуса недостижимые границы не участвуют
+            // в проекции. Сами касательные сохраняем и при сужении поиска.
+            let low = lo.map(|x| x.max(-radius));
+            let high = hi.map(|x| x.min(radius));
+            let mut model = Cuts(
+                planes
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|(g, b, _)| {
+                        (0..4)
+                            .map(|j| g[j] * if g[j] > 0. { high[j] } else { low[j] })
+                            .sum::<f64>()
+                            > *b
+                    })
+                    .collect(),
+            );
+            let Some(p) = model.active_step(scale, low, high) else {
+                break;
+            };
+            let b = self.move_areas(best, p);
+            // Не тратим ещё одно решение НДМ на практически тот же шаг.
+            if sum(b) >= sum(best) - 1e-4 || (0..4).all(|j| (b[j] - a[j]).abs() < 1e-7) {
+                break;
+            }
+            if sum(b) >= sum(incumbent) && (0..4).all(|j| (b[j] - a[j]).abs() < 0.015) {
+                break;
+            }
+            let mut next = cases.clone();
+            let Some(ok) = self.trial_cases(b, &mut next) else {
+                radius *= 0.5;
+                if radius < 1e-4 {
+                    break;
+                }
+                refresh = false;
+                continue;
+            };
+            refresh = true;
+            a = b;
+            cases = next;
+            if ok {
+                // На стыке рядов меняется производная по площади.
+                let edge = self.bounds(b).2;
+                let old_edge = self.bounds(best).2;
+                if (0..4).any(|j| edge[j] != old_edge[j] && self.limits[j].len() > 1) {
+                    planes.0.clear();
+                } else {
+                    for (g, slack, _) in &mut planes.0 {
+                        *slack = (*slack - dot(*g, p)).max(0.);
+                    }
+                }
+                best = b;
+                radius = (radius * 1.5).min(scale);
+            }
+        }
+        best
+    }
+
+    fn trial_cases(&self, a: Areas, cases: &mut [Case]) -> Option<bool> {
+        let sec = self.section(a).ok()?;
+        let mut ok = true;
+        for c in cases {
+            let loads = self.corrected(self.demands[c.i], a).ok()?;
+            let goal = sec.target(loads[c.k].0).ok()?;
+            let sol = sec.newton(goal, sec.material(stage(c.k)), c.q)?;
+            c.q = sol.q;
+            ok &= sol.passed();
+        }
+        Some(ok)
+    }
+
+    pub(super) fn joint_strength(
+        &self,
+        base: Areas,
+        active: &[usize],
+        all: &[usize],
+    ) -> (Areas, Option<Refinement>) {
         if sum(base) - sum(self.min) < 0.015 || active.is_empty() {
-            return base;
+            return (base, None);
         }
         let Ok(start) = self.section(base) else {
-            return base;
+            return (base, None);
         };
         let mut cases = self.candidates(&start, base, active);
         if cases.is_empty() {
-            return base;
+            return (base, None);
         }
+        let initial = cases.clone();
+        let mut last_trial_sum = sum(base);
         let mut accepted = base;
         let mut a = base;
         let scale = sum(base) * 0.12;
@@ -323,28 +446,13 @@ impl Search<'_> {
                     }
                 }
                 let b = self.move_areas(a, p);
+                last_trial_sum = sum(b);
                 if dot(p, p).sqrt() < 0.00005 || sum(b) > sum(base) * 1.02 {
                     end = true;
                 }
                 if !end {
                     let mut next = cases.clone();
-                    let mut ok = true;
-                    let valid = self.section(b).is_ok_and(|sec| {
-                        next.iter_mut().all(|c| {
-                            let Ok(loads) = self.corrected(self.demands[c.i], b) else {
-                                return false;
-                            };
-                            let st = stage(c.k);
-                            let goal = sec.target(loads[c.k].0).unwrap();
-                            let Some(sol) = sec.newton(goal, sec.material(st), c.q) else {
-                                return false;
-                            };
-                            c.q = sol.q;
-                            ok &= sol.passed();
-                            true
-                        })
-                    });
-                    if valid {
+                    if let Some(ok) = self.trial_cases(b, &mut next) {
                         if ok && sum(b) < sum(best) {
                             best = b;
                         }
@@ -391,13 +499,15 @@ impl Search<'_> {
                 cases.push(Case { i, k, q: [0.; 6] });
                 for c in &mut cases {
                     let Ok(loads) = self.corrected(self.demands[c.i], base) else {
-                        return accepted;
+                        return (accepted, None);
                     };
                     let Ok(r) = start.strength(loads[c.k].0, c.k % 2 == 1) else {
-                        return accepted;
+                        return (accepted, None);
                     };
                     c.q = r.q;
                 }
+                // Сохраняем последнюю пробу, отклонённую другим сочетанием.
+                // Если бюджет итераций исчерпан, новой пробы уже не будет.
                 a = base;
                 best = base;
                 radius = scale;
@@ -405,12 +515,53 @@ impl Search<'_> {
                 failures = 0;
             }
         }
-        accepted
+        // Для решения на нижней границе перераспределять нечего.
+        if sum(accepted) - sum(self.min) < 0.015 {
+            return (accepted, None);
+        }
+        (
+            accepted,
+            Some(Refinement {
+                cases: initial,
+                last_trial_sum,
+            }),
+        )
+    }
+
+    // Неудача добора по трещинам тоже повод проверить другой вариант ПС1.
+    pub(super) fn refine_if_needed(
+        &self,
+        base: Areas,
+        accepted: Areas,
+        all: &[usize],
+        search: Refinement,
+        failed: bool,
+    ) -> Option<Areas> {
+        if !search.needed(accepted, failed) {
+            return None;
+        }
+        let alternative = self.redistribute(base, search.cases, accepted);
+        (sum(alternative) < sum(accepted) - 1e-4
+            && self.check_strength(alternative, all, false).is_ok())
+        .then_some(alternative)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refinement_uses_unconfirmed_reduction_and_keeps_failure_fallback() {
+        let search = Refinement {
+            cases: vec![],
+            last_trial_sum: 40.,
+        };
+        // Не сравниваем с начальной раскладкой: часть экономии уже подтверждена.
+        assert!(!search.needed([10.; 4], false));
+        assert!(!search.needed([10.01; 4], false));
+        assert!(search.needed([10.02; 4], false));
+        assert!(search.needed([10.; 4], true));
+    }
+
     fn row(area_cm2: f64, cover_mm: f64) -> BarRow {
         BarRow {
             cover_mm,
