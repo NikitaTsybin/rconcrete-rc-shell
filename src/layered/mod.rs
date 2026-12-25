@@ -2,6 +2,10 @@
 pub use crate::{BarRow, Demand, Forces as Load, RowLayout, Settings, Shell};
 use crate::{CONCRETE, STEEL};
 mod design;
+mod jacobian;
+mod service_gradient;
+pub use jacobian::Derivatives;
+pub use service_gradient::WidthGradient;
 mod kernel;
 mod limit;
 pub use design::{design, Design};

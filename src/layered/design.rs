@@ -1,5 +1,7 @@
 //! Независимый подбор по совместному равновесию шести компонент.
 use super::*;
+mod joint;
+mod refined;
 use crate::Background;
 type Areas = [f64; 4];
 
@@ -269,75 +271,125 @@ impl Search<'_> {
                 }
             }
         }
-        a = best;
+        let candidate = self.joint_strength(best, &active, &u);
+        let trial = self.finish(candidate, &u, iterations);
+        // Добор может только увеличивать площади. Пока новый итог не больше
+        // исходной прочности, исходная раскладка заведомо не выиграет.
+        let total = |d: &Design| d.rows.iter().flatten().map(|b| b.area_cm2).sum::<f64>();
+        if candidate == best
+            || trial
+                .as_ref()
+                .is_ok_and(|v| total(v) <= best.iter().sum::<f64>() + 1e-9)
+        {
+            return trial;
+        }
+        let reserve = self.finish(best, &u, iterations);
+        match (trial, reserve) {
+            (Ok(a), Ok(b)) => Ok(if total(&b) < total(&a) - 1e-9 { b } else { a }),
+            (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+            (Err(a), Err(b)) => Err(format!("После уточнения {a}. Исходный подбор {b}")),
+        }
+    }
+    fn finish(&self, best: Areas, u: &[usize], mut iterations: usize) -> Result<Design, String> {
+        let mut saved = None;
+        let mut a = best;
         let strength = self.layout(a);
-        for _ in 0..24 {
-            iterations += 1;
-            let s = self.section(a)?;
-            let mut next = a;
-            let mut long_mm = 0_f64;
-            let mut short_mm = 0_f64;
-            let mut ratio = 0.;
-            let mut critical = None;
-            for d in self.demands {
-                if zero(d.normative) && zero(d.normative_long) {
-                    continue;
-                }
-                let service = s.service(d.normative, d.normative_long);
-                let Ok(v) = service else {
-                    next = std::array::from_fn(|j| next[j].max(a[j] * 1.16));
-                    break;
-                };
-                long_mm = long_mm.max(v.long_mm);
-                short_mm = short_mm.max(v.short_mm);
-                if v.utilization > ratio {
-                    critical = Some(d.id);
-                    ratio = v.utilization;
-                }
-                if v.passed() {
-                    continue;
-                }
-                let mut raised = false;
-                for w in &v.rows {
-                    let j = w.row.group;
-                    let k = (w.long_mm / s.settings.acrcl).max(w.short_mm / s.settings.acrcsh);
-                    if k > 1. + 1e-8 {
-                        next[j] = next[j].max(a[j] * (1. + 0.90 * (k - 1.)).clamp(1.008, 2.));
-                        raised = true;
+        let conventional = (|| -> Result<Design, String> {
+            for pass in 0..24 {
+                iterations += 1;
+                let s = self.section(a)?;
+                let mut next = a;
+                let mut long_mm = 0_f64;
+                let mut short_mm = 0_f64;
+                let mut ratio = 0.;
+                let mut critical = None;
+                let mut active = Vec::new();
+                let mut use_refined = pass == 0;
+                for (index, d) in self.demands.iter().enumerate() {
+                    if zero(d.normative) && zero(d.normative_long) {
+                        continue;
+                    }
+                    let service = s.service(d.normative, d.normative_long);
+                    let Ok(v) = service else {
+                        use_refined = false;
+                        next = std::array::from_fn(|j| next[j].max(a[j] * 1.16));
+                        break;
+                    };
+                    long_mm = long_mm.max(v.long_mm);
+                    short_mm = short_mm.max(v.short_mm);
+                    if v.utilization > ratio {
+                        critical = Some(d.id);
+                        ratio = v.utilization;
+                    }
+                    if v.passed() {
+                        continue;
+                    }
+                    let mut raised = false;
+                    for w in &v.rows {
+                        let j = w.row.group;
+                        let k = (w.long_mm / s.settings.acrcl).max(w.short_mm / s.settings.acrcsh);
+                        if k > 1. + 1e-8 {
+                            next[j] = next[j].max(a[j] * (1. + 0.90 * (k - 1.)).clamp(1.008, 2.));
+                            raised = true;
+                        }
+                    }
+                    if !raised {
+                        next = std::array::from_fn(|j| next[j].max(a[j] * 1.1));
+                    }
+                    if use_refined {
+                        if v.overstress {
+                            use_refined = false;
+                        } else {
+                            active.push((index, v));
+                        }
                     }
                 }
-                if !raised {
-                    next = std::array::from_fn(|j| next[j].max(a[j] * 1.1));
+                if next != a {
+                    if let Some(d) = use_refined
+                        .then(|| self.polish(best, u, active, iterations))
+                        .flatten()
+                    {
+                        // Дальнейший пропорциональный добор не может опуститься
+                        // ниже первого шага, ограниченного вместимостью рядов.
+                        let floor = (0..4).map(|j| next[j].min(self.max[j])).sum::<f64>();
+                        if refined::sum(&d) <= floor + 1e-9 {
+                            return Ok(d);
+                        }
+                        saved = Some(d);
+                    }
+                    a = self.adjust(a, next)?;
+                    continue;
                 }
-            }
-            if next != a {
-                a = self.adjust(a, next)?;
-                continue;
-            }
-            if let Some(i) = (a != best)
-                .then(|| self.check_strength(a, &u, false).err())
-                .flatten()
-            {
-                let (mut raise, _) = self.predict(a, &[i])?;
-                if raise == a {
-                    raise = a.map(|x| x * 1.05);
+                if let Some(i) = (a != best)
+                    .then(|| self.check_strength(a, u, false).err())
+                    .flatten()
+                {
+                    let (mut raise, _) = self.predict(a, &[i])?;
+                    if raise == a {
+                        raise = a.map(|x| x * 1.05);
+                    }
+                    a = self.adjust(a, raise)?;
+                    continue;
                 }
-                a = self.adjust(a, raise)?;
-                continue;
+                if !s.within_area_limits {
+                    return Err("Нарушены ограничения площадей".into());
+                }
+                return Ok(Design {
+                    strength,
+                    rows: self.layout(a),
+                    long_mm,
+                    short_mm,
+                    critical,
+                    iterations,
+                });
             }
-            if !s.within_area_limits {
-                return Err("Нарушены ограничения площадей".into());
-            }
-            return Ok(Design {
-                strength,
-                rows: self.layout(a),
-                long_mm,
-                short_mm,
-                critical,
-                iterations,
-            });
+            Err("ПС2: не удалось подтвердить итоговую раскладку".into())
+        })();
+        match (saved, conventional) {
+            (Some(d), Ok(old)) if refined::sum(&old) <= refined::sum(&d) + 1e-9 => Ok(old),
+            (Some(d), _) => Ok(d),
+            (None, r) => r,
         }
-        Err("ПС2: не удалось подтвердить итоговую раскладку".into())
     }
 }
 /// Подбор по шести усилиям. Порядок групп X−, X+, Y−, Y+.

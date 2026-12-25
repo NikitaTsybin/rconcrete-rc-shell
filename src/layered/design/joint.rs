@@ -1,0 +1,553 @@
+//! Совместное уточнение по прочности. Все шаги относятся к одному сечению.
+use super::*;
+mod active;
+use std::array::from_fn;
+type Matrix = [State; 4];
+fn dot(a: Areas, b: Areas) -> f64 {
+    (0..4).map(|i| a[i] * b[i]).sum()
+}
+fn sum(a: Areas) -> f64 {
+    a.iter().sum()
+}
+
+// Минимизация суммы площадей с квадратичным штрафом за длину шага.
+// Проекция на пересечение линеаризованных ограничений методом Хилдрета.
+#[derive(Default)]
+pub(super) struct Cuts(Vec<(Areas, f64, f64)>);
+impl Cuts {
+    pub(super) fn add(&mut self, g: Areas, slack: f64) {
+        let n = dot(g, g).sqrt();
+        if n > 1e-13 && n.is_finite() {
+            self.0.push((g.map(|x| x / n), slack / n, 0.));
+        }
+    }
+    fn add_bounds(&mut self, lo: Areas, hi: Areas) {
+        for j in 0..4 {
+            let mut u = [0.; 4];
+            u[j] = 1.;
+            self.add(u, hi[j]);
+            u[j] = -1.;
+            self.add(u, -lo[j]);
+        }
+    }
+    pub(super) fn step(&mut self, scale: f64, lo: Areas, hi: Areas) -> Areas {
+        self.add_bounds(lo, hi);
+        let mut p = [-scale; 4];
+        for _ in 0..100 {
+            let mut change = 0_f64;
+            for (g, b, l) in &mut self.0 {
+                let v = (dot(*g, p) - *b).max(-*l);
+                *l += v;
+                change = change.max(v.abs());
+                for j in 0..4 {
+                    p[j] -= v * g[j];
+                }
+            }
+            if change < 1e-7 * scale {
+                break;
+            }
+        }
+        from_fn(|j| p[j].clamp(lo[j], hi[j]))
+    }
+}
+#[derive(Clone, Copy)]
+struct Case {
+    i: usize,
+    k: usize,
+    q: State,
+}
+fn stage(k: usize) -> Stage {
+    if k % 2 == 0 {
+        Stage::Design
+    } else {
+        Stage::Sustained
+    }
+}
+fn face(q: State, t: f64) -> [f64; 3] {
+    from_fn(|j| -(q[j] + t * q[j + 3]))
+}
+fn compression(q: State, t: f64) -> (f64, f64) {
+    let [x, y, g] = face(q, t);
+    ((x + y + (x - y).hypot(g)) * 0.5, g.atan2(x - y) * 0.5)
+}
+fn strain(q: State, t: f64, angle: f64) -> f64 {
+    let [x, y, g] = face(q, t);
+    let (s, c) = angle.sin_cos();
+    x * c * c + y * s * s + g * s * c
+}
+fn plane(cuts: &mut Cuts, q: State, dq: Matrix, t: f64, angle: f64) {
+    let e = strain(q, t, angle);
+    if e <= 0. {
+        return;
+    }
+    let opposite = strain(q, -t, angle);
+    let g = from_fn(|j| strain(dq[j], t, angle));
+    cuts.add(g, 3.49998 - e);
+    if opposite > 0. && e >= 1.8 {
+        // На границе полного сжатия e(e−3,5)+1,5 e' = 0.
+        let grad = from_fn(|j| (2. * e - 3.5) * g[j] + 1.5 * strain(dq[j], -t, angle));
+        cuts.add(grad, e * (3.5 - e) - 1.5 * opposite - 0.00006);
+    }
+}
+fn constraints(s: &Section, c: Case, dq: Matrix, cuts: &mut Cuts) {
+    let q = c.q;
+    for t in [-1., 1.] {
+        let (_, angle) = compression(q, t);
+        plane(cuts, q, dq, t, angle);
+    }
+    // Для полностью сжатого направления критическая ось может отличаться
+    // от главных осей обеих граней. Уточняем направление на луче деформаций.
+    if [-1., 1.].iter().all(|&t| compression(q, t).0 > 0.)
+        && [-1., 1.].iter().any(|&t| compression(q, t).0 > 1.65)
+    {
+        let mut l = 0.;
+        let mut h = 1.5;
+        let mut hit = None;
+        for _ in 0..28 {
+            let u = 0.5 * (l + h);
+            if let Some(p) = limit::boundary(q.map(|v| v * u), false) {
+                hit = Some(p);
+                h = u;
+            } else {
+                l = u;
+            }
+        }
+        if let Some((ang, t)) = hit {
+            plane(cuts, q, dq, t as f64, ang);
+        }
+    }
+    for r in &s.rows {
+        let eps = r.strain(q);
+        let g = from_fn(|j| r.strain(dq[j]));
+        cuts.add(g, 24.99999 - eps);
+        cuts.add(g.map(|x| -x), 24.99999 + eps);
+    }
+}
+impl Search<'_> {
+    // Градиент усиленного My. D = Db + Ds (1 − Db/Dref).
+    fn wall_grad(&self, a: Areas, i: usize, k: usize) -> Option<Areas> {
+        let mut v = [0.; 4];
+        if self.shell.second_order || self.shell.wall.is_none() {
+            return Some(v);
+        }
+        let st = self
+            .shell
+            .strip(self.demands[i], a, std::f64::consts::FRAC_PI_2)
+            .ok()?;
+        if let Some(w) = st
+            .wall_effects
+            .iter()
+            .find(|w| w.long_term == (k % 2 == 1) && w.reverse == (k >= 2))
+        {
+            let h = self.shell.thickness_mm / 1000.;
+            let s = self.shell.settings;
+            let ds = [s.asby, s.asty].map(|d| 14000. * (h / 2. - d / 1000.).powi(2));
+            let ref_d = 140000000. * h.powi(3) / 12.;
+            let factor = (ref_d - w.d_kn_m2) / (ref_d - a[2] * ds[0] - a[3] * ds[1]);
+            for j in 2..4 {
+                v[j] = -w.my_kn_m_per_m * (w.eta - 1.) * factor * ds[j - 2] / w.d_kn_m2;
+            }
+        }
+        Some(v)
+    }
+    fn sensitivity(&self, s: &Section, c: Case, a: Areas, right: [bool; 4]) -> Option<Matrix> {
+        let st = stage(c.k);
+        let jac = s.derivatives(c.q, st);
+        let wm = self.wall_grad(a, c.i, c.k)?;
+        let mut out = [[0.; 6]; 4];
+        for j in 0..4 {
+            let (idx, r) = s
+                .rows
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, r)| r.group == j)?;
+            let mut b = jac.bars[idx];
+            if let Some(n) = self.limits[j].get(r.index + 1).filter(|_| right[j]) {
+                let t = (1. - 2. * n.cover_mm / s.h) * if j % 2 == 0 { -1. } else { 1. };
+                let bar = Row { t, ..*r };
+                let m = s.material(st);
+                let mut df = kernel::stress_at(c.q, t, m).map(|x| -x);
+                df[bar.axis()] += bar.stress(c.q, m);
+                b = from_fn(|u| 0.1 * df[u % 3] * if u < 3 { 1. } else { -s.h * t / 2000. });
+            }
+            b[4] -= wm[j];
+            out[j] = solver::linear(jac.state, b.map(|x| -x))?;
+        }
+        Some(out)
+    }
+    fn candidates(&self, s: &Section, a: Areas, active: &[usize]) -> Vec<Case> {
+        let mut top = [(0., None); 6];
+        for &i in active {
+            let Ok(loads) = self.corrected(self.demands[i], a) else {
+                continue;
+            };
+            for (k, (f, _)) in loads.into_iter().enumerate() {
+                if zero(f) {
+                    continue;
+                }
+                let Some(sol) = s.solve(s.target(f).unwrap(), stage(k), None) else {
+                    continue;
+                };
+                let q = sol.q;
+                let mut score = [0_f64; 6];
+                for r in &s.rows {
+                    score[r.group] = score[r.group].max(r.strain(q).abs() / 2.);
+                }
+                for (u, t) in [-1., 1.].into_iter().enumerate() {
+                    score[4 + u] = compression(q, t).0 / 3.5;
+                }
+                for j in 0..6 {
+                    if score[j] > top[j].0 {
+                        top[j] = (score[j], Some(Case { i, k, q }));
+                    }
+                }
+            }
+        }
+        let mut result = Vec::new();
+        let max = top.iter().map(|t| t.0).fold(0., f64::max);
+        for (r, c) in top {
+            if let Some(c) = c.filter(|c| {
+                r >= 0.65 * max && !result.iter().any(|x: &Case| x.i == c.i && x.k == c.k)
+            }) {
+                result.push(c);
+            }
+        }
+        result
+    }
+    // Ограничиваем один шаг ближайшим стыком рядов. На стыке выбираем
+    // одностороннюю производную по знаку пробного приращения.
+    pub(super) fn bounds(&self, a: Areas) -> (Areas, Areas, [bool; 4]) {
+        let mut lo = from_fn(|j| self.min[j] - a[j]);
+        let mut hi = from_fn(|j| self.max[j] - a[j]);
+        let mut at = [false; 4];
+        for j in 0..4 {
+            let mut end = 0.;
+            for r in &self.limits[j] {
+                end += r.area_cm2;
+                let x = end - a[j];
+                if x < -1e-9 {
+                    lo[j] = lo[j].max(x);
+                } else if x > 1e-9 {
+                    hi[j] = hi[j].min(x);
+                    break;
+                } else {
+                    at[j] = true;
+                }
+            }
+        }
+        (lo, hi, at)
+    }
+    fn move_areas(&self, a: Areas, p: Areas) -> Areas {
+        from_fn(|j| {
+            let x = (a[j] + p[j]).clamp(self.min[j], self.max[j]);
+            let mut cap = 0.;
+            for r in &self.limits[j] {
+                cap += r.area_cm2;
+                if (x - cap).abs() < 1e-9 && cap <= self.max[j] && cap >= self.min[j] {
+                    return cap;
+                }
+            }
+            x
+        })
+    }
+    pub(super) fn joint_strength(&self, base: Areas, active: &[usize], all: &[usize]) -> Areas {
+        if sum(base) - sum(self.min) < 0.015 || active.is_empty() {
+            return base;
+        }
+        let Ok(start) = self.section(base) else {
+            return base;
+        };
+        let mut cases = self.candidates(&start, base, active);
+        if cases.is_empty() {
+            return base;
+        }
+        let mut accepted = base;
+        let mut a = base;
+        let scale = sum(base) * 0.12;
+        let mut radius = scale;
+        let mut best = base;
+        let mut end = false;
+        let mut failures = 0;
+        for it in 0..28 {
+            if !end {
+                let Ok(s) = self.section(a) else {
+                    break;
+                };
+                let (lo, hi, at) = self.bounds(a);
+                let mut right = [false; 4];
+                let mut p = [0.; 4];
+                for side in 0..2 {
+                    let mut cuts = Cuts(Vec::new());
+                    for &c in &cases {
+                        let Some(dq) = self.sensitivity(&s, c, a, right) else {
+                            end = true;
+                            break;
+                        };
+                        constraints(&s, c, dq, &mut cuts);
+                    }
+                    if end {
+                        break;
+                    }
+                    p = cuts.step(
+                        radius,
+                        lo.map(|x| x.max(-radius)),
+                        hi.map(|x| x.min(radius)),
+                    );
+                    if side == 1 {
+                        break;
+                    }
+                    right = from_fn(|j| at[j] && p[j] > 1e-8);
+                    if !right.contains(&true) {
+                        break;
+                    }
+                }
+                let b = self.move_areas(a, p);
+                if dot(p, p).sqrt() < 0.00005 || sum(b) > sum(base) * 1.02 {
+                    end = true;
+                }
+                if !end {
+                    let mut next = cases.clone();
+                    let mut ok = true;
+                    let valid = self.section(b).is_ok_and(|sec| {
+                        next.iter_mut().all(|c| {
+                            let Ok(loads) = self.corrected(self.demands[c.i], b) else {
+                                return false;
+                            };
+                            let st = stage(c.k);
+                            let goal = sec.target(loads[c.k].0).unwrap();
+                            let Some(sol) = sec.newton(goal, sec.material(st), c.q) else {
+                                return false;
+                            };
+                            c.q = sol.q;
+                            ok &= sol.passed();
+                            true
+                        })
+                    });
+                    if valid {
+                        if ok && sum(b) < sum(best) {
+                            best = b;
+                        }
+                        if sum(b) > sum(a) && sum(a) > sum(best) {
+                            radius *= 0.58;
+                        }
+                        a = b;
+                        cases = next;
+                    } else {
+                        radius *= 0.28;
+                        failures += 1;
+                    }
+                    end = radius < 0.0001 || failures >= 5;
+                }
+            }
+            if end || it == 27 {
+                if sum(best) >= sum(accepted) - 1e-6 {
+                    break;
+                }
+                // Проверяем все РСУ без стартовых значений оптимизатора.
+                let Err(i) = self.check_strength(best, all, false) else {
+                    accepted = best;
+                    break;
+                };
+                let Ok(sec) = self.section(best) else {
+                    break;
+                };
+                let Ok(loads) = self.corrected(self.demands[i], best) else {
+                    break;
+                };
+                let mut extra = None;
+                for (k, (f, _)) in loads.into_iter().enumerate() {
+                    if !zero(f) && !sec.strength(f, k % 2 == 1).is_ok_and(|v| v.passed()) {
+                        extra = Some(k);
+                        break;
+                    }
+                }
+                let Some(k) = extra else {
+                    break;
+                };
+                if cases.iter().any(|c| c.i == i && c.k == k) {
+                    break;
+                }
+                cases.push(Case { i, k, q: [0.; 6] });
+                for c in &mut cases {
+                    let Ok(loads) = self.corrected(self.demands[c.i], base) else {
+                        return accepted;
+                    };
+                    let Ok(r) = start.strength(loads[c.k].0, c.k % 2 == 1) else {
+                        return accepted;
+                    };
+                    c.q = r.q;
+                }
+                a = base;
+                best = base;
+                radius = scale;
+                end = false;
+                failures = 0;
+            }
+        }
+        accepted
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(area_cm2: f64, cover_mm: f64) -> BarRow {
+        BarRow {
+            cover_mm,
+            area_cm2,
+            diameter_mm: Some(20.),
+        }
+    }
+    fn demand(f: Load) -> Demand {
+        Demand {
+            id: 1,
+            design: f,
+            design_long: Load::default(),
+            normative: Load::default(),
+            normative_long: Load::default(),
+        }
+    }
+    #[test]
+    fn moment_and_deformation_gradients_of_wall() {
+        let shell = Shell::wall(
+            300.,
+            Settings {
+                wall_height: true,
+                wall_height_mm: Some(4250.),
+                asby: 70.,
+                asty: 62.,
+                concrete: 5,
+                ..Default::default()
+            },
+            4.25,
+            3.4,
+        );
+        let a = [12., 8., 14., 21.];
+        let limits = from_fn(|j| vec![row(100., [45., 45., 70., 62.][j])]);
+        let demands = [demand(Load {
+            n: [-500., -2700., 100.],
+            m: [3., 40., 1.],
+        })];
+        let job = Search {
+            shell,
+            demands: &demands,
+            limits: &limits,
+            min: [3.; 4],
+            max: [100.; 4],
+            bg: [None; 4],
+        };
+        let f = |v: Areas| job.corrected(demands[0], v).unwrap()[0].0;
+        let q = |v: Areas| job.section(v).unwrap().strength(f(v), false).unwrap().q;
+        let sec = job.section(a).unwrap();
+        let grad = job.wall_grad(a, 0, 0).unwrap();
+        assert!(grad[2] < 0. && grad[3] < 0.);
+        let dq = job
+            .sensitivity(
+                &sec,
+                Case {
+                    i: 0,
+                    k: 0,
+                    q: q(a),
+                },
+                a,
+                [false; 4],
+            )
+            .unwrap();
+        for j in 0..4 {
+            let mut hi = a;
+            let mut lo = a;
+            let h = 0.001;
+            hi[j] += h;
+            lo[j] -= h;
+            assert!((grad[j] - (f(hi).m[1] - f(lo).m[1]) / (2. * h)).abs() < 1e-8);
+            for k in 0..6 {
+                assert!((dq[j][k] - (q(hi)[k] - q(lo)[k]) / (2. * h)).abs() < 1e-7);
+            }
+        }
+    }
+    #[test]
+    fn derivative_switches_at_capacity() {
+        let shell = Shell::plate(
+            300.,
+            Settings {
+                concrete: 5,
+                ..Default::default()
+            },
+        );
+        let a = [12., 8., 14., 21.];
+        let limits = from_fn(|_| vec![row(12., 35.), row(88., 91.)]);
+        let f = Load {
+            n: [-1100., -1800., 100.],
+            m: [5., 10., 0.],
+        };
+        let demands = [demand(f)];
+        let job = Search {
+            shell,
+            demands: &demands,
+            limits: &limits,
+            min: [3.; 4],
+            max: [100.; 4],
+            bg: [None; 4],
+        };
+        let q = |v: Areas| job.section(v).unwrap().strength(f, false).unwrap().q;
+        let sec = job.section(a).unwrap();
+        let c = Case {
+            i: 0,
+            k: 0,
+            q: q(a),
+        };
+        let (lo, hi, at) = job.bounds(a);
+        assert!(at[0] && lo[2] == -2. && hi[1] == 4.);
+        for d in [-1., 1.] {
+            let dq = job
+                .sensitivity(&sec, c, a, [d > 0., false, false, false])
+                .unwrap();
+            let h = d * 0.0001;
+            let mut x = a;
+            x[0] += h;
+            let qp = q(x);
+            for k in 0..6 {
+                assert!((dq[0][k] - (qp[k] - c.q[k]) / h).abs() < 2e-7);
+            }
+        }
+    }
+    #[test]
+    fn joint_redistribution_is_verified() {
+        let sh = Shell::plate(
+            1100.,
+            Settings {
+                concrete: 5,
+                steel: 0,
+                maximum_percent: Some(10.),
+                minimum_percent: 0.115,
+                ..Default::default()
+            },
+        );
+        let lim = from_fn(|j| {
+            vec![
+                row([77., 62., 77., 62.][j], [56., 72., 88., 44.][j]),
+                row(400., [122., 128., 158., 100.][j]),
+            ]
+        });
+        let mut d = demand(Load {
+            n: [-1422., -502., 475.],
+            m: [-1266., 1902., -2538.],
+        });
+        d.design_long = Load {
+            n: d.design.n.map(|x| x * 0.7),
+            m: d.design.m.map(|x| x * 0.7),
+        };
+        let mut other = d;
+        other.id = 2;
+        other.design = d.design_long;
+        let ds = [d, other];
+        let after = design(sh, &ds, &lim, [None; 4]).unwrap();
+        assert!(after.strength.iter().any(|g| g.len() > 1));
+        for rows in [&after.strength, &after.rows] {
+            let s = Section::new(&sh, rows).unwrap();
+            for v in ds {
+                assert!(s.check(v).unwrap().passed());
+            }
+        }
+    }
+}
