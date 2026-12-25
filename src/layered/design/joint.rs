@@ -176,6 +176,26 @@ impl Search<'_> {
         }
         Some(out)
     }
+    // Те же ограничения по деформациям, что и у совместного поиска ПС1.
+    pub(super) fn include_strength(
+        &self,
+        s: &Section,
+        a: Areas,
+        ids: &[usize],
+        cuts: &mut Cuts,
+    ) -> Option<()> {
+        let cases = self.candidates(s, a, ids);
+        if cases.is_empty() {
+            return None;
+        }
+        let at = self.bounds(a).2;
+        for c in cases {
+            let dq = self.sensitivity(s, c, a, at)?;
+            constraints(s, c, dq, cuts);
+        }
+        Some(())
+    }
+
     fn candidates(&self, s: &Section, a: Areas, active: &[usize]) -> Vec<Case> {
         let mut top = [(0., None); 6];
         for &i in active {
@@ -186,7 +206,7 @@ impl Search<'_> {
                 if zero(f) {
                     continue;
                 }
-                let Some(sol) = s.solve(s.target(f).unwrap(), stage(k), None) else {
+                let Ok(StrengthReport::Equilibrium(sol)) = s.strength_report(f, k % 2 == 1) else {
                     continue;
                 };
                 let q = sol.q;

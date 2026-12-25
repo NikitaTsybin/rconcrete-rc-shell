@@ -123,6 +123,7 @@ impl Search<'_> {
         }
         let ok = self.check_strength(a, uls, false).is_ok();
         ok.then(|| Design {
+            warnings: self.shell.layout_warnings(a),
             strength: self.layout(base),
             rows: self.layout(a),
             long_mm: long,
@@ -130,6 +131,80 @@ impl Search<'_> {
             critical,
             iterations,
         })
+    }
+
+    // Увеличение одного ряда ради раскрытия может перегрузить сжатый бетон.
+    // Возвращаемся к допустимому по ПС1 основанию, ограничиваем совместно
+    // приращения по деформациям и раскрытию. Никаких данных соседних КЭ.
+    pub(super) fn coupled_top_up(
+        &self,
+        base: Areas,
+        uls: &[usize],
+        failed: usize,
+        mut iterations: usize,
+    ) -> Option<Design> {
+        let mut a = base;
+        let mut strength = vec![failed];
+        let mut service = Vec::new();
+        let mut saved = None;
+        for _ in 0..12 {
+            let Some(s) = self.section(a).ok() else { break };
+            let mut active = Vec::new();
+            let mut passed = true;
+            for (i, d) in self.demands.iter().enumerate() {
+                if zero(d.normative) && zero(d.normative_long) {
+                    continue;
+                }
+                let Some(v) = self.evaluate(&s, i) else {
+                    return saved;
+                };
+                if !v.passed() {
+                    passed = false;
+                    if !service.contains(&i) {
+                        service.push(i);
+                    }
+                }
+                if service.contains(&i) {
+                    active.push((i, v));
+                }
+            }
+            if passed {
+                if let Err(i) = self.check_strength(a, uls, false) {
+                    if !strength.contains(&i) {
+                        strength.push(i);
+                    }
+                } else {
+                    if saved.as_ref().is_some_and(|d| sum(d) <= cost(a) + 1e-6) {
+                        break;
+                    }
+                    saved = self.certify(&s, a, base, uls, &active, iterations);
+                }
+            }
+            let Some(mut model) = Linearization::new(self, &s, &active) else {
+                break;
+            };
+            if self
+                .include_strength(&s, a, &strength, &mut model.cuts)
+                .is_none()
+            {
+                break;
+            }
+            let lo = from_fn(|j| base[j] - a[j]);
+            let hi = from_fn(|j| self.max[j] - a[j]);
+            let Some(step) = model.cuts.active_step((cost(a) * 0.1).max(0.1), lo, hi) else {
+                break;
+            };
+            if !step.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let next = self.limited_step(a, base, step, 0.3);
+            if saved.is_some() && cost(next) >= cost(a) - 1e-4 || next == a {
+                break;
+            }
+            a = next;
+            iterations += 1;
+        }
+        saved
     }
 
     pub(super) fn polish(

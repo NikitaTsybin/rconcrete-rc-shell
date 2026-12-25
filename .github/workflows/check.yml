@@ -1,5 +1,13 @@
 name: Проверка библиотеки
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full_audit:
+        description: "Полная независимая проверка 2 400 сечений по лучу"
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -26,3 +34,42 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r oracle/requirements.txt
       - run: python oracle/generate.py
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: cargo build --release --locked --example audit_cases
+      - run: python audit_solver/fixed_cases.py
+      - run: python audit_solver/run.py strip --model experimental --seeds 11 12 --n 6 --jobs 2 --strict
+      - run: python audit_solver/run.py strip --model experimental --seeds 11 12 --n 6 --jobs 2 --strict --path fixed
+
+  audit-full:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: cargo build --release --locked --example audit_cases
+      - run: python audit_solver/run.py strip --model experimental --seeds 11 12 --n 1200 --jobs 2 --strict
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-audit
+          path: audit_solver/out/experimental/*.jsonl
+          if-no-files-found: error

@@ -6,6 +6,7 @@ use crate::Background;
 type Areas = [f64; 4];
 
 pub struct Design {
+    pub warnings: Vec<crate::Review>,
     pub strength: RowLayout,
     pub rows: RowLayout,
     pub long_mm: f64,
@@ -93,18 +94,22 @@ impl Search<'_> {
                 if zero(f) {
                     continue;
                 }
-                let stage = if long {
-                    Stage::Sustained
+                let passed = if fast {
+                    let stage = if long {
+                        Stage::Sustained
+                    } else {
+                        Stage::Design
+                    };
+                    s.newton(
+                        s.target(f).unwrap(),
+                        s.material(stage),
+                        [-0.005, -0.005, 0., 0., 0., 0.],
+                    )
+                    .is_some_and(|x| x.passed())
                 } else {
-                    Stage::Design
+                    matches!(s.strength_report(f,long),Ok(StrengthReport::Equilibrium(x)) if x.passed())
                 };
-                let goal = s.target(f).unwrap();
-                let res = if fast {
-                    s.newton(goal, s.material(stage), [-0.005, -0.005, 0., 0., 0., 0.])
-                } else {
-                    s.solve(goal, stage, None)
-                };
-                if !res.is_some_and(|x| x.passed()) {
+                if !passed {
                     return Err(i);
                 }
             }
@@ -297,6 +302,8 @@ impl Search<'_> {
     }
     fn finish(&self, best: Areas, u: &[usize], mut iterations: usize) -> Result<Design, String> {
         let mut saved = None;
+        let mut coupled = None;
+        let mut retried = false;
         let mut a = best;
         let strength = self.layout(a);
         let conventional = (|| -> Result<Design, String> {
@@ -369,6 +376,10 @@ impl Search<'_> {
                     .then(|| self.check_strength(a, u, false).err())
                     .flatten()
                 {
+                    if !retried {
+                        retried = true;
+                        coupled = self.coupled_top_up(best, u, i, iterations);
+                    }
                     let (mut raise, _) = self.predict(a, &[i])?;
                     if raise == a {
                         raise = a.map(|x| x * 1.05);
@@ -380,6 +391,7 @@ impl Search<'_> {
                     return Err("Нарушены ограничения площадей".into());
                 }
                 return Ok(Design {
+                    warnings: self.shell.layout_warnings(a),
                     strength,
                     rows: self.layout(a),
                     long_mm,
@@ -390,6 +402,15 @@ impl Search<'_> {
             }
             Err("ПС2: не удалось подтвердить итоговую раскладку".into())
         })();
+        // Даже при неудаче уточнения сохраняем прежний резерв.
+        if let Some(new) = coupled {
+            if saved
+                .as_ref()
+                .is_none_or(|d| refined::sum(&new) < refined::sum(d))
+            {
+                saved = Some(new);
+            }
+        }
         match (saved, conventional) {
             (Some(d), Ok(old)) if refined::sum(&old) <= refined::sum(&d) + 1e-9 => Ok(old),
             (Some(d), _) => Ok(d),
@@ -406,11 +427,26 @@ pub fn design(
     limits: &RowLayout,
     bg: [Option<Background>; 4],
 ) -> Result<Design, String> {
+    design_above(shell, demands, limits, bg, [0.; 4])
+}
+
+pub(crate) fn design_above(
+    shell: Shell,
+    demands: &[Demand],
+    limits: &RowLayout,
+    bg: [Option<Background>; 4],
+    floor: Areas,
+) -> Result<Design, String> {
     let mut min = [0.; 4];
     let mut max = [0.; 4];
     if demands.is_empty() {
         return Err("Нет сочетаний".into());
     }
+    // Для расчёта устойчивости и проверки геометрии берём реальные привязки.
+    let mut shell = shell;
+    let s = &mut shell.settings;
+    [s.asbx, s.astx, s.asby, s.asty] =
+        std::array::from_fn(|i| limits[i].first().map_or(f64::NAN, |r| r.cover_mm));
     shell.settings.validate(shell.thickness_mm)?;
     if shell.settings.wall_height && shell.wall.is_none() && !shell.second_order {
         return Err("Для учёта высоты используйте Shell::wall".into());
@@ -442,16 +478,14 @@ pub fn design(
         {
             return Err("Неверные параметры рядов".into());
         }
-        if shell.wall.is_some()
-            && !shell.second_order
-            && i >= 2
-            && (limits[i].len() != 1
-                || limits[i][0].cover_mm != [shell.settings.asby, shell.settings.asty][i - 2])
-        {
-            return Err("Для устойчивости пока поддерживается один вертикальный ряд на грань с привязкой из Settings".into());
+        if shell.wall.is_some() && !shell.second_order && i >= 2 && limits[i].len() != 1 {
+            return Err(
+                "Для устойчивости пока поддерживается один вертикальный ряд на грань".into(),
+            );
         }
         min[i] = (shell.thickness_mm * shell.settings.minimum_percent / 10.)
-            .max(bg[i].map_or(0., |b| b.area_cm2));
+            .max(bg[i].map_or(0., |b| b.area_cm2))
+            .max(floor[i]);
         max[i] = (shell.thickness_mm * shell.settings.maximum_percent.unwrap_or(100.) / 10.)
             .min(limits[i].iter().map(|b| b.area_cm2).sum());
         if min[i] <= 0. || min[i] > max[i] {

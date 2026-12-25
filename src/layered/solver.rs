@@ -36,7 +36,7 @@ pub(super) fn linear(mut a: [[f64; 6]; 6], mut b: Forces) -> Option<State> {
     }
     b.iter().all(|v| v.is_finite()).then_some(b)
 }
-fn norm(r: Forces) -> f64 {
+pub(super) fn norm(r: Forces) -> f64 {
     r.into_iter()
         .map(|x| {
             if x.is_finite() {
@@ -59,9 +59,27 @@ impl Section {
             steel_exceeded: self.rows.iter().any(|b| b.strain(q).abs() > 25. + 1e-8),
         }
     }
-    pub(super) fn newton(&self, target: Forces, m: Material, mut q: State) -> Option<Solution> {
+    pub(super) fn newton(&self, target: Forces, m: Material, q: State) -> Option<Solution> {
         let tol = 1e-9 + norm(target) * 2e-10;
-        let mut f = self.response(q, m);
+        self.newton_system(
+            target,
+            q,
+            tol,
+            m.rbt == 0.,
+            |x| self.response(x, m),
+            |x| self.tangent(x, m),
+        )
+    }
+    pub(super) fn newton_system(
+        &self,
+        target: Forces,
+        mut q: State,
+        tol: f64,
+        cracked: bool,
+        response: impl Fn(State) -> Forces,
+        tangent: impl Fn(State) -> [[f64; 6]; 6],
+    ) -> Option<Solution> {
+        let mut f = response(q);
         for iter in 0..36 {
             let error = sub(target, f);
             let size = norm(error);
@@ -71,15 +89,15 @@ impl Section {
             if size <= tol {
                 return Some(self.solution(q, size));
             }
-            let mut j = self.tangent(q, m);
-            if iter >= 14 || (q == [0.; 6] && m.rbt == 0.) {
+            let mut j = tangent(q);
+            if iter >= 14 || (q == [0.; 6] && cracked) {
                 for k in 0..6 {
                     let delta = 1e-7 * (1. + q[k].abs());
                     let mut trial = q;
                     trial[k] += delta;
-                    let plus = self.response(trial, m);
+                    let plus = response(trial);
                     trial[k] = q[k] - delta;
-                    let minus = self.response(trial, m);
+                    let minus = response(trial);
                     for i in 0..6 {
                         j[i][k] = (plus[i] - minus[i]) / (2. * delta);
                     }
@@ -98,7 +116,7 @@ impl Section {
                 for _ in 0..18 {
                     let trial = std::array::from_fn(|i| q[i] + weight * step[i]);
                     if norm(trial) <= 200. {
-                        let next = self.response(trial, m);
+                        let next = response(trial);
                         if norm(sub(target, next)) < size * (1. - 1e-5 * weight) {
                             accepted = Some((trial, next));
                             break 'step;
@@ -149,6 +167,16 @@ impl Section {
         stage: Stage,
         seed: Option<State>,
     ) -> Option<Solution> {
+        self.solve_tracking(target, stage, seed, |_, _| {})
+    }
+
+    pub(super) fn solve_tracking(
+        &self,
+        target: Forces,
+        stage: Stage,
+        seed: Option<State>,
+        mut record: impl FnMut(f64, &Solution),
+    ) -> Option<Solution> {
         let m = self.material(stage);
         if norm(target) == 0. {
             return Some(self.solution([0.; 6], 0.));
@@ -189,6 +217,7 @@ impl Section {
                 if next == 1. {
                     return Some(v);
                 }
+                record(next, &v);
                 q = v.q;
                 t = next;
                 dt *= 1.5;
@@ -201,16 +230,19 @@ impl Section {
         }
         None
     }
+    /// Возвращает решение только для исходных усилий. Подробный результат
+    /// диагностики при отказе доступен через strength_report.
     pub fn strength(&self, load: Load, long: bool) -> Result<Solution, String> {
-        self.solve(
-            self.target(load)?,
-            if long {
-                Stage::Sustained
-            } else {
-                Stage::Design
-            },
-            None,
-        )
-        .ok_or_else(|| "ПС1: равновесие не подтверждено".into())
+        match self.strength_report(load, long)? {
+            StrengthReport::Equilibrium(state) => Ok(state),
+            StrengthReport::Exhausted(limit) => Err(format!(
+                "ПС1 ({}): {limit}",
+                if long {
+                    "длительная"
+                } else {
+                    "полная"
+                }
+            )),
+        }
     }
 }

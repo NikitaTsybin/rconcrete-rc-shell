@@ -10,7 +10,7 @@ mod rows;
 pub use rows::review::Review;
 mod section;
 mod wall;
-pub use rows::{Background, BarRow, RowDesign, RowLayout};
+pub use rows::{Background, BarRow, LayeredFailure, RowDesign, RowLayout};
 pub use section::*;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -65,10 +65,11 @@ pub enum WallEccentricity {
     Included,
 }
 impl WallEccentricity {
-    fn magnitude(self, moment: f64, n: f64, accidental: f64) -> f64 {
+    fn magnitude(self, moment: f64, n: f64, accidental: f64, direction: f64) -> f64 {
         match self {
             Self::Minimum => moment.abs().max(n * accidental),
-            Self::Add => moment.abs() + n * accidental,
+            // При малом My проверяются My + N·ea и My − N·ea.
+            Self::Add => (moment + direction * n * accidental).abs(),
             Self::Included => moment.abs(),
         }
     }
@@ -117,7 +118,7 @@ impl ConcreteFactors {
             duration * self.additional_rbt,
         ]
     }
-    fn validate(self) -> Result<(), String> {
+    fn validate(self, concrete: usize) -> Result<(), String> {
         if [
             self.gamma_b1_short,
             self.gamma_b1_long,
@@ -131,6 +132,18 @@ impl ConcreteFactors {
         .any(|x| !x.is_finite() || x <= 0. || !(100. * x).is_finite())
         {
             return Err("Проверьте коэффициенты условий работы бетона".into());
+        }
+        let Some(&(_, rb, eb, ..)) = CONCRETE.get(concrete) else {
+            return Err("Проверьте класс бетона".into());
+        };
+        for sustained in [false, true] {
+            let strength = rb * self.multipliers(sustained)[0];
+            let knee = 0.6 * strength / eb;
+            if !(knee > 0. && knee < 0.002 && (0.4 * strength / (0.002 - knee)).is_finite()) {
+                return Err(
+                    "Коэффициенты Rb нарушают порядок точек диаграммы сжатия бетона".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -188,7 +201,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn validate_source(self) -> Result<(), String> {
-        self.concrete_factors.validate()?;
+        self.concrete_factors.validate(self.concrete)?;
         if self.concrete >= CONCRETE.len()
             || self.steel >= STEEL.len()
             || [self.asbx, self.asby, self.astx, self.asty]
@@ -218,7 +231,7 @@ impl Settings {
         Ok(())
     }
     pub fn validate(self, h: f64) -> Result<(), String> {
-        self.concrete_factors.validate()?;
+        self.concrete_factors.validate(self.concrete)?;
         if self.concrete >= CONCRETE.len()
             || self.steel >= STEEL.len()
             || !h.is_finite()
@@ -327,7 +340,7 @@ impl Wall {
     }
     fn both_signs(self, g: &Group, f: Forces) -> bool {
         f.m[1].abs() <= 1e-9
-            || (g.settings.wall_eccentricity == WallEccentricity::Minimum
+            || (g.settings.wall_eccentricity != WallEccentricity::Included
                 && f.m[1].abs() < -f.n[1] * self.accidental(g.h))
     }
 
@@ -391,7 +404,7 @@ impl Wall {
         let accidental = self.accidental(group.h);
         let moment = full.m[1];
         let policy = group.settings.wall_eccentricity;
-        let magnitude = policy.magnitude(moment, n, accidental);
+        let magnitude = policy.magnitude(moment, n, accidental, direction);
         let eccentricity = magnitude / n;
 
         if tangent {
@@ -409,7 +422,7 @@ impl Wall {
             } else {
                 long.m[1].signum()
             };
-            sign * policy.magnitude(long.m[1], -long.n[1], accidental)
+            sign * policy.magnitude(long.m[1], -long.n[1], accidental, sign)
         } else {
             long.m[1]
         };
@@ -468,6 +481,8 @@ impl AreaView {
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Review>,
     /// As1 lower X, As2 upper X, As3 lower Y, As4 upper Y, cm²/m.
     pub areas: [f64; 4],
     /// Verified ULS reinforcement before any serviceability increase.
@@ -936,6 +951,7 @@ impl DesignJob {
         let combined = combinations(&input)?;
         let cells = vec![
             Cell {
+                warnings: Vec::new(),
                 areas: [0.; 4],
                 strength_areas: None,
                 crack_short: 0.,

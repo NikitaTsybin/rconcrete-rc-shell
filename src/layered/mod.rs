@@ -1,7 +1,10 @@
 //! Проверка сечения слоистой оболочки с заданными физическими рядами.
 pub use crate::{BarRow, Demand, Forces as Load, RowLayout, Settings, Shell};
 use crate::{CrackPath, CONCRETE, STEEL};
+mod capacity;
+pub use capacity::{Governing, RayLimit, StrengthReport};
 mod design;
+pub(crate) use design::design_above;
 mod jacobian;
 mod service_gradient;
 pub use jacobian::Derivatives;

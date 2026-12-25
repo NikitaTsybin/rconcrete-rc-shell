@@ -1,6 +1,8 @@
 //! Row-aware sizing and fixed-layout checks on a metre strip.
 use super::*;
 mod angular;
+mod cross;
+pub use cross::LayeredFailure;
 mod face;
 pub(crate) use angular::with_crack_cache;
 mod study;
@@ -43,7 +45,25 @@ pub(crate) fn totals(rows: &RowLayout) -> [f64; 4] {
 }
 
 pub(super) mod review;
+pub(crate) fn fits(rows: &RowLayout, h: f64) -> bool {
+    totals(rows).iter().sum::<f64>() < 10. * h
+}
+
 fn prepare(
+    shell: &Shell,
+    rows: &RowLayout,
+    demands: &[Demand],
+) -> Result<(Group, Vec<Combined>), String> {
+    let model = prepare_limits(shell, rows, demands)?;
+    if !fits(rows, shell.thickness_mm) {
+        return Err("Сумма площадей арматуры исчерпывает сечение. Проверьте единицы см²/м".into());
+    }
+    Ok(model)
+}
+
+// Вместимости рядов задают независимые границы поиска. Проверяем заполнение
+// сечения только для фактической раскладки, включая пробные варианты.
+fn prepare_limits(
     shell: &Shell,
     rows: &RowLayout,
     demands: &[Demand],
@@ -68,9 +88,6 @@ fn prepare(
         if layer.is_empty() || !layer.iter().map(|r| r.area_cm2).sum::<f64>().is_finite() {
             return Err(format!("Проверьте площади рядов группы {}", i + 1));
         }
-    }
-    if totals(rows).iter().sum::<f64>() >= 10. * shell.thickness_mm {
-        return Err("Сумма площадей арматуры исчерпывает сечение. Проверьте единицы см²/м".into());
     }
     let s = &mut model.settings;
     [s.asbx, s.astx, s.asby, s.asty] = std::array::from_fn(|i| rows[i][0].cover_mm);
@@ -526,6 +543,7 @@ impl Shell {
             .maximum_percent
             .map_or(f64::INFINITY, |p| p * g.h / 10.);
         Ok(Verification {
+            warnings: self.layout_warnings(areas),
             areas,
             within_area_limits: areas.iter().all(|a| *a >= min - 1e-10 && *a <= max + 1e-10),
             strength_failure: if confirm {
@@ -617,6 +635,9 @@ impl Search<'_> {
 
     fn trial(&mut self, areas: Units, cracks: bool) -> bool {
         let rows = self.layout(areas);
+        if !fits(&rows, self.group.h) {
+            return false;
+        }
         let check = || -> Result<bool, String> {
             if cracks && !self.active_fit.is_empty() {
                 for &ci in &self.active_fit {
@@ -1092,7 +1113,7 @@ impl Shell {
             }
         }
         let limits = &bounded;
-        let (group, raw) = prepare(self, limits, demands)?;
+        let (group, raw) = prepare_limits(self, limits, demands)?;
         let min = (group.settings.minimum_percent * group.h * 10. - 1e-8).ceil() as u32;
         if min == 0 || limits.iter().flatten().any(|r| units(r.area_cm2) == 0) {
             return Err("Проверьте пределы рядов с шагом 0,01 см²/м".into());

@@ -1,5 +1,7 @@
 //! Audit driver: JSON lines in -> JSON lines out.
-use rconcrete_rc_shell::{layered, BarRow, Demand, Forces, RowLayout, Settings, Shell, WoodRule};
+use rconcrete_rc_shell::{
+    layered, BarRow, CrackPath, Demand, Forces, RowLayout, Settings, Shell, WoodRule,
+};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 fn f3(v: &Value) -> [f64; 3] {
@@ -16,6 +18,11 @@ fn sol(s: &layered::Solution) -> Value {
 }
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or("strip".into());
+    let path = match std::env::args().nth(2).as_deref() {
+        Some("fixed") => CrackPath::FixedN,
+        None | Some("ray") => CrackPath::Proportional,
+        _ => panic!("Выберите путь ray или fixed"),
+    };
     let out = std::io::stdout();
     let mut out = std::io::BufWriter::new(out.lock());
     for line in std::io::stdin().lock().lines() {
@@ -23,6 +30,7 @@ fn main() {
         let mut st = Settings {
             concrete: c["concrete"].as_u64().unwrap() as usize,
             steel: c["steel"].as_u64().unwrap() as usize,
+            crack_path: path,
             minimum_percent: 0.01,
             ..Default::default()
         };
@@ -135,8 +143,19 @@ fn main() {
                         ("full", d[0].design, false),
                         ("long", d[0].design_long, true),
                     ] {
-                        r[n] = match s.strength(f, l) {
-                            Ok(x) => {
+                        r[n] = match s.strength_report(f, l) {
+                            Ok(layered::StrengthReport::Exhausted(limit)) => {
+                                let governs = match limit.governing {
+                                    layered::Governing::Concrete { angle_rad, face } => {
+                                        json!({"material":"concrete","face":face,"angle":angle_rad})
+                                    }
+                                    layered::Governing::Steel { group, index } => {
+                                        json!({"material":"steel","group":group,"index":index})
+                                    }
+                                };
+                                json!({"limit":{"lambda":limit.lambda,"upper_lambda":limit.upper_lambda,"utilization":limit.utilization(),"governing":governs,"lower":sol(&limit.admissible),"upper":sol(&limit.exceeded)}})
+                            }
+                            Ok(layered::StrengthReport::Equilibrium(x)) => {
                                 let mut v = sol(&x);
                                 let g = s.resultants(
                                     x.q,
@@ -157,7 +176,7 @@ fn main() {
                         Err(e) => json!({"err": e}),
                         Ok(v) => {
                             let ck = |c: &Option<layered::Crack>| {
-                                c.as_ref().map(|c| json!({"lambda": c.lambda, "face": c.face, "angle": c.angle_rad, "before": sol(&c.before), "after": sol(&c.after)}))
+                                c.as_ref().map(|c| json!({"lambda": c.lambda, "axial_only": c.axial_only, "face": c.face, "angle": c.angle_rad, "before": sol(&c.before), "after": sol(&c.after)}))
                             };
                             json!({"full": sol(&v.full), "sus": sol(&v.sustained), "cf": ck(&v.crack_full), "cs": ck(&v.crack_sustained),
                               "long": v.long_mm, "short": v.short_mm, "over": v.overstress, "u": v.utilization,

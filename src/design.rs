@@ -46,7 +46,7 @@ impl Plan<'_> {
             self.shell.settings.maximum_area(self.shell.thickness_mm),
         );
         apply_background(&mut rows, self.background);
-        Some(rows)
+        rows::fits(&rows, self.shell.thickness_mm).then_some(rows)
     }
 
     fn accepts(&self, rows: &RowLayout) -> Result<bool, String> {
@@ -1078,6 +1078,7 @@ impl Shell {
             })?;
             let a = totals(&rows);
             Ok(Cell {
+                warnings: self.layout_warnings(a),
                 verified: true,
                 areas: a,
                 strength_areas: Some(a),
@@ -1109,6 +1110,7 @@ impl Shell {
             _ => (0, None),
         };
         Ok(Cell {
+            warnings: r.verification.warnings,
             areas: a,
             strength_areas: Some(totals(&r.strength)),
             crack_short: c.crack_short,

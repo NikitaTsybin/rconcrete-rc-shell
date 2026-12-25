@@ -1,5 +1,7 @@
 import json,sys,numpy as np,lay,ndm,collections
-from ndm import ES
+import os,service
+from ray_capacity import verify_limit
+path=os.environ.get("RC_AUDIT_PATH","ray")
 cs=[json.loads(l) for l in open(sys.argv[1])];rs=[json.loads(l) for l in open(sys.argv[2])];cnt=collections.Counter();mx=collections.defaultdict(float)
 A=np.array
 if not cs or len(cs)!=len(rs) or any(c['id']!=r['id'] for c,r in zip(cs,rs)):
@@ -13,6 +15,13 @@ for c,r in zip(cs,rs):
         return q
     for tag,F,kind,de in(('full','d','full',c['df']),('long','dl','long',c['de'])):
         g=L.goal(c[F]);x=r[tag];own=L.ok(kind,g,None);good=own is not None and own[1]<=1
+        if 'limit' in x:
+            limit = x['limit']
+            mx['eq limit'] = max(mx['eq limit'], verify_limit(L,kind,g,limit))
+            cnt[tag+' confirmed '+limit['governing']['material']] += 1
+            if good:
+                raise ValueError(f"{c['id']} {tag}: найдено допустимое равновесие при полной нагрузке")
+            continue
         if 'err' in x:
             cnt[tag+' noconv / '+('EXISTS' if good else 'none')]+=1
             if good:print('NOCONV',c['id'],tag,c['kind'],'de',de,'own util',own[1])
@@ -40,21 +49,22 @@ for c,r in zip(cs,rs):
             if L.lim(q,True)[0]>1+1e-6:print('UNC',c['id'],F,L.lim(q,True)[0])
             cnt['uncracked']+=1;continue
         cnt['cracked']+=1
-        l=k['lambda'];qb=chk(k['before']['q'],g*l,'pre','before');ub=L.lim(qb,True)[0]
+        l=k['lambda']
+        boundary=service.onset(L,g,path)
+        if boundary is None:
+            raise ValueError(f"{c['id']} {F}: независимый расчёт не подтвердил трещину")
+        scale, axial, _, _=boundary
+        if abs(scale-l)>1e-4 or axial!=k['axial_only']:
+            raise ValueError(f"{c['id']} {F}: разные этапы или коэффициенты образования трещины")
+        load=g*l
+        if path=='fixed':
+            if axial: load[3:]=0.
+            else: load[:3]=g[:3]
+        qb=chk(k['before']['q'],load,'pre','before');ub=L.lim(qb,True)[0]
         if abs(ub-1)>1e-4:print('ONSET',c['id'],F,'limit util at onset',ub,'lambda',l)
         if un is not None and un<1-1e-6:print('FALSECRACK',c['id'],un,l)
-        qa=chk(k['after']['q'],g*l,'ser','after');qp=chk(v[ap]['q'],g,'ser','applied')
-        hh=L.h;m=C.M['ser'];eb,rt=m.eb,C.M['pre'].rt
-        for gr in range(4):
-            I=np.where(C.g==gr)[0];j=gr//2;ep=qp[j]+L.zt[I]*qp[j+3];ea=qa[j]+L.zt[I]*qa[j+3];T=ep>0
-            if not T.any():continue
-            At=C.A[I][T].sum();d=At/(C.A[I][T]/C.D[I][T]).sum()
-            hi=qb[j]+abs(qb[j+3]);lo=qb[j]-abs(qb[j+3]);xt=hh if lo>=0 else 0 if hi<=0 else hh*hi/(hi-lo)
-            for ii,x,y in zip(I,ep,ea):
-                s=float(m.ss(x));sc=float(m.ss(y))
-                if s<=0:continue
-                ht=min(max(xt,2*C.cov[ii]),hh/2);ls=np.clip(500*ht/At*d,max(10*d,100),min(40*d,400))
-                w[ii]=.5*(1+.2*np.clip(1+(qp[j]-abs(qp[j+3]))/(.6*rt/eb),0,1))*np.clip(1-.8*max(sc,0)/s,.2,1)*s/ES*ls
+        qa=chk(k['after']['q'],load,'ser','after');qp=chk(v[ap]['q'],g,'ser','applied')
+        w[:]=service.widths(L,qb,qa,qp)
     lg=1.4*wd[1].max();sh=(wd[0]+.4*wd[1]).max();mx['width']=max(mx['width'],abs(lg-v['long']),abs(sh-v['short']))
     if max(abs(lg-v['long']),abs(sh-v['short']))>1e-4:print('W',c['id'],lg,v['long'],sh,v['short'])
 print(len(cs),*sorted(cnt.items()),sep='\n');print(dict(mx))

@@ -140,7 +140,10 @@ def ray(Nc,Mc,n,m,closed=False,want=False,origin=None):
     if want: return L,j,w[b,j]
     return L
 class Case:
-    def __init__(s,c):
+    def __init__(s,c,path=None):
+        s.path=path or os.environ.get("RC_AUDIT_PATH","ray")
+        if s.path not in ("ray","fixed"):
+            raise ValueError("Выберите путь ray или fixed")
         s.c=c;s.h=c['h'];h=s.h
         s.z=np.concatenate([[(r[0]-h/2)*(1 if g%2==0 else -1) for r in c['rows'][g]] for g in range(4)])
         s.A=np.concatenate([[r[1]*100 for r in c['rows'][g]] for g in range(4)])
@@ -220,7 +223,36 @@ class Case:
         if I.size==0:return res
         ms=s.M['ser']
         sel=W[I]>0
-        ec,kc,er1=solve(ms,h,a[I]*L[I],b[I]*L[I],W[I],s.z)
+        # L характеризует достижение границы при пропорциональной нагрузке.
+        # Для FixedN независимо пересекаем ту же ломаную сначала осевой
+        # силой, затем моментом при уже приложенной продольной силе.
+        cn,cm=a[I]*L[I],b[I]*L[I]
+        axial=np.zeros(I.size,bool)
+        if s.path=="fixed":
+            active=np.flatnonzero(np.abs(b[I])>1e-4)
+            for start in range(0,len(active),128):
+                ids=active[start:start+128]
+                t=I[ids]
+                nc=N[None]+W[t]@q.T
+                mc=M[None]-(W[t]*s.z)@q.T
+                zero=np.zeros(t.size)
+                u,j,w=ray(nc,mc,a[t],zero,want=True)
+                first=(a[t]>0)&(u<=1+1e-8)
+                axial[ids]=first
+                cn[ids[first]]=a[t[first]]*u[first]
+                cm[ids[first]]=0.
+                rest=~first
+                if rest.any():
+                    z=zero[rest]
+                    v,j[rest],w[rest]=ray(nc[rest],mc[rest],z,b[t[rest]],
+                                           origin=(a[t[rest]],z),want=True)
+                    if np.any(~np.isfinite(v)|(v>1+1e-6)):
+                        raise ValueError(f"FixedN: не найдена граница, сечение {s.c.get('id')}")
+                    cn[ids[rest]]=a[t[rest]]
+                    cm[ids[rest]]=b[t[rest]]*v
+                E[t]=e[j]+w*(e[j+1]-e[j])
+                K[t]=k[j]+w*(k[j+1]-k[j])
+        ec,kc,er1=solve(ms,h,cn,cm,W[I],s.z)
         ea,ka,er2=solve(ms,h,a[I],b[I],W[I],s.z,(ec,kc))
         zz=np.where(sel,s.z,0)
         bad=(er1>1e-8)|(er2>1e-8)
@@ -244,8 +276,37 @@ class Case:
                 psi=np.clip(1-.8*np.maximum(sc[:,j],0)/np.maximum(sg[:,j],1e-30),.2,1)
                 wd[:,j]=np.where((sg[:,j]>0)&sel[:,j]&(mxs>0),.5*ph*psi*sg[:,j]/ES*ls,0)
         res['w'][I]=wd;res['r'][I]=1/L[I];res['bad'][I]=bad;res['smax']=np.where(sel,sg,-1e9).max()
-        if detail:res.update(I=I,E=E[I],K=K[I],ec=ec,kc=kc,ea=ea,ka=ka,sg=sg,sc=sc,ph=ph)
+        if detail:res.update(onset_N=cn,onset_M=cm,axial=axial,I=I,E=E[I],K=K[I],ec=ec,kc=kc,ea=ea,ka=ka,sg=sg,sc=sc,ph=ph)
         return res
+    def tension_edges(s,F):
+        # Если деформация одной грани нулевая, а второй положительная,
+        # в сечении с трещиной усилия несут только стержни. Для упругих
+        # рядов исключаем кривизну из N, M. В переменной t = tan(theta)
+        # получаем многочлен степени не выше 4. Его корни лишь добавляют
+        # углы для обычной проверки с нелинейными диаграммами.
+        n,m=F['n'],F['m']
+        if max(n[0],n[1])+abs(n[2])<=0:
+            return []
+        npoly=np.array([n[0],2*n[2],n[1]])
+        mpoly=np.array([m[0],2*m[2],m[1]])*1000
+        angles=[]
+        def polynomial(values):
+            return np.array([values[s.isx].sum(),0.,values[~s.isx].sum()])
+        for sign in (-1,1):
+            depth=s.h/2+sign*s.z
+            # При повороте эпюры первыми достигают площадки наиболее
+            # удалённые от нулевой грани ряды. Их усилия известны.
+            for last in np.unique(depth):
+                elastic=s.A*depth*(depth<=last)
+                yielded=s.A*(depth>last)*s.M['ser'].rs/1000
+                n0=npoly-polynomial(yielded)
+                m0=mpoly+polynomial(yielded*s.z)
+                eq=np.convolve(m0,polynomial(elastic))+np.convolve(n0,polynomial(elastic*s.z))
+                for root in np.roots(eq[::-1]):
+                    if abs(root.imag)<1e-8:
+                        angles.append(np.arctan(root.real)%np.pi)
+        return angles
+
     def service(s,F,Fl,n=180):
         best=[0,0,0];bad=False;arg=[0,0]
         def run(th):
@@ -256,10 +317,16 @@ class Case:
                 j=v.argmax()
                 if v[j]>best[i]:best[i]=v[j];arg[i]=th[j]
             best[2]=max(best[2],f['r'].max(),l['r'].max());return sh,lg
-        th=np.concatenate([np.arange(n)*np.pi/n,princ(F),princ(Fl)]);sh,lg=run(th)
+        th=np.concatenate([np.arange(n)*np.pi/n,princ(F),princ(Fl)])
+        if EXPERIMENT:
+            th=np.r_[th,s.tension_edges(F),s.tension_edges(Fl)]
+        sh,lg=run(th)
         for v in(sh,lg):
             top=v.max()
-            c=[i for i in range(n) if v[i]>.9*top and v[i]>=v[i-1] and v[i]>=v[(i+1)%n] and top>0][:4]
+            # Порядок обхода углов не должен отдавать приоритет плоской
+            # площадке перед более высокими пиками (пример 1100191).
+            local=[i for i in range(n) if v[i]>.9*top and v[i]>=v[(i-1)%n] and v[i]>=v[(i+1)%n]]
+            c=sorted(local,key=lambda i:-v[i])[:4]
             if c: run(np.concatenate([np.linspace(th[i]-np.pi/n,th[i]+np.pi/n,41) for i in c]))
         return best[0],best[1],best[2],bad,np.degrees(arg[0]),np.degrees(arg[1])
 def proj(F,th):

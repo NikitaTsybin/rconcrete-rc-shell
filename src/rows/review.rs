@@ -1,8 +1,14 @@
 //! Дополнительные сигналы для проектировщика. Не входят в критерий сходимости НДМ.
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Review {
+    /// Проверьте условия бетонирования стены. Автоматически γb3 не меняем.
+    WallGammaB3Unity,
+    /// Доля всех физических рядов от площади сечения. Проверить единицы и размещение.
+    HighReinforcement {
+        percent: f64,
+    },
     Shear {
         id: u64,
         sustained: bool,
@@ -31,6 +37,19 @@ pub enum Review {
 }
 
 impl Shell {
+    pub(crate) fn layout_warnings(&self, areas: [f64; 4]) -> Vec<Review> {
+        let mut warnings = Vec::new();
+        if self.wall.is_some() && self.settings.concrete_factors.gamma_b3 == 1. {
+            warnings.push(Review::WallGammaB3Unity);
+        }
+        let percent = 10. * areas.iter().sum::<f64>() / self.thickness_mm;
+        // Эвристика контроля ввода, не нормативный предел.
+        if percent >= 10. {
+            warnings.push(Review::HighReinforcement { percent });
+        }
+        warnings
+    }
+
     /// Справочные проверки СП 63 для метровой полосы. Nxy в кН/м, Mxy в кН·м/м,
     /// площади в см²/м. Группы 0..3 соответствуют X−, X+, Y−, Y+.
     /// Пункт 8.1.3 здесь оценивается только для чистого одноосного изгиба.
@@ -134,6 +153,7 @@ impl Shell {
                 }
             }
         }
+        result.extend(self.layout_warnings(totals(rows)));
         Ok(result)
     }
 }

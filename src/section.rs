@@ -43,6 +43,7 @@ pub struct CrackReport {
 
 #[derive(Debug)]
 pub struct Verification {
+    pub warnings: Vec<Review>,
     /// Exact supplied areas in cm²/m, bottom X, top X, bottom Y, top Y.
     pub areas: [f64; 4],
     /// First direction where admissible NDM equilibrium could not be established.

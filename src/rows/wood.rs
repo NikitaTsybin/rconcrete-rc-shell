@@ -369,6 +369,9 @@ impl Checks<'_> {
     }
 
     fn test(&mut self, rows: &RowLayout, full: bool) -> bool {
+        if !fits(rows, self.g.h) {
+            return false;
+        }
         let axes = self.rule.map(|_| Axes::new(self.g, rows));
         let wa = |i: usize| {
             axes.as_ref()
@@ -528,7 +531,7 @@ impl Shell {
                 }
             }
         }
-        let (g, c) = prepare(self, &bounded, d)?;
+        let (g, c) = prepare_limits(self, &bounded, d)?;
         let data = states(&c);
         let lower = (g.settings.minimum_percent * g.h * 10. - 1e-8).ceil() as u32;
         let cap: Units = std::array::from_fn(|i| {
@@ -649,7 +652,7 @@ impl Shell {
                 }
             }
         }
-        let (g, c) = prepare(self, &bounded, d)?;
+        let (g, c) = prepare_limits(self, &bounded, d)?;
         let (starting, _) = actions(&g, &c, previous)?;
         let data = if g.wall.is_some() {
             wall_states(&starting)
