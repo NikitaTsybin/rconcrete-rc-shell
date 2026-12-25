@@ -22,8 +22,9 @@ pub(super) fn linear(mut a: [[f64; 6]; 6], mut b: Forces) -> Option<State> {
         }
         for j in i + 1..6 {
             let x = a[j][i] / a[i][i];
-            for k in i + 1..6 {
-                a[j][k] -= x * a[i][k];
+            let pivot = a[i];
+            for (v, p) in a[j][i + 1..].iter_mut().zip(&pivot[i + 1..]) {
+                *v -= x * *p;
             }
             b[j] -= x * b[i];
         }

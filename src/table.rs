@@ -153,7 +153,7 @@ fn screen(sec: Section, rows: &[(f64, f64)], nm: [f64; 2]) -> Option<bool> {
                 nr = n;
             }
         }
-        if !(nr > nl) {
+        if nr.partial_cmp(&nl) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
         let ml = p[l].m(rows);
@@ -275,6 +275,42 @@ impl Pieces {
     }
 }
 
+// Local derivatives of both M(N) branches at fixed N for a trial section.
+// Output M in kNm, dM/dN in m, dM/dA in kNm per cm², in strip bar order.
+pub(crate) fn slopes(sec: Section, bars: &[(f64, f64)], n: f64) -> [(f64, f64, [f64; ROWS]); 2] {
+    let c = Contour::lookup(sec, bars);
+    std::array::from_fn(|side| {
+        let p = &c.sides[side];
+        let (mut l, mut r) = (0, p.len() - 1);
+        let nt = n * 1e3;
+        while r - l > 1 {
+            let j = (r + l) / 2;
+            if p[j].n(bars) < nt {
+                l = j;
+            } else {
+                r = j;
+            }
+        }
+        let a = p[l];
+        let b = p[r];
+        let na = a.n(bars);
+        let delta = b.n(bars) - na;
+        let u = if delta > 1e-6 {
+            ((nt - na) / delta).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let ma = a.m(bars);
+        let dm = b.m(bars) - ma;
+        let slope = if delta > 1e-6 { dm / delta } else { 0. };
+        let mut g = [0.; ROWS];
+        for (i, &(_, z)) in bars.iter().enumerate() {
+            g[i] = (-z - slope) * (a.force[i] + u * (b.force[i] - a.force[i])) * 1e-6;
+        }
+        ((ma + u * dm) * 1e-6, slope / 1000., g)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,40 +400,4 @@ mod tests {
             assert_eq!(screen(s, rows, [0., 5000.]), Some(false));
         });
     }
-}
-
-// Local derivatives of both M(N) branches at fixed N for a trial section.
-// Output M in kNm, dM/dN in m, dM/dA in kNm per cm², in strip bar order.
-pub(crate) fn slopes(sec: Section, bars: &[(f64, f64)], n: f64) -> [(f64, f64, [f64; ROWS]); 2] {
-    let c = Contour::lookup(sec, bars);
-    std::array::from_fn(|side| {
-        let p = &c.sides[side];
-        let (mut l, mut r) = (0, p.len() - 1);
-        let nt = n * 1e3;
-        while r - l > 1 {
-            let j = (r + l) / 2;
-            if p[j].n(bars) < nt {
-                l = j;
-            } else {
-                r = j;
-            }
-        }
-        let a = p[l];
-        let b = p[r];
-        let na = a.n(bars);
-        let delta = b.n(bars) - na;
-        let u = if delta > 1e-6 {
-            ((nt - na) / delta).clamp(0., 1.)
-        } else {
-            0.
-        };
-        let ma = a.m(bars);
-        let dm = b.m(bars) - ma;
-        let slope = if delta > 1e-6 { dm / delta } else { 0. };
-        let mut g = [0.; ROWS];
-        for (i, &(_, z)) in bars.iter().enumerate() {
-            g[i] = (-z - slope) * (a.force[i] + u * (b.force[i] - a.force[i])) * 1e-6;
-        }
-        ((ma + u * dm) * 1e-6, slope / 1000., g)
-    })
 }

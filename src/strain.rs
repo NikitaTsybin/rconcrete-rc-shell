@@ -91,7 +91,7 @@ impl Section {
             let b = b0 / h;
             let c = c0 / (h * h);
             let d = a * c - b * b;
-            if !(d > 0.) {
+            if d.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             let de = (b * r.1 - c * r.0) / d;

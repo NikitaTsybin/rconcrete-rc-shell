@@ -5,6 +5,22 @@ use crate::*;
 const LOCAL: &[f64] = &[5., 4., 2., 1., 0.5, 0.2, 0.1];
 const WIDE: &[f64] = &[0., 7., 3., 1.5, 0.7, 0.35, 0.15, 0.06];
 const RESTART: &[f64] = &[4., 2., 1., 0.5, 0.2, 0.08];
+// Round to hundredths, ties to even. FMA recovers the sign of the error
+// when multiplication rounds a nearby value to an exact half-integer.
+fn round_area(v: f64) -> f64 {
+    let x = v * 100.;
+    if x.fract() == 0.5 {
+        let residual = v.mul_add(100., -x);
+        if residual > 0. {
+            return x.ceil() / 100.;
+        }
+        if residual < 0. {
+            return x.floor() / 100.;
+        }
+    }
+    x.round_ties_even() / 100.
+}
+
 fn sum(r: &RowLayout) -> f64 {
     totals(r).iter().sum()
 }
@@ -100,8 +116,14 @@ impl Plan<'_> {
         restart: bool,
     ) -> Option<RowLayout> {
         let proposal = table::during_search(|| {
-            self.shell
-                .joint_pass(&self.uls, self.limits, self.background, start, radii)
+            self.shell.joint_pass(
+                self.method,
+                &self.uls,
+                self.limits,
+                self.background,
+                start,
+                radii,
+            )
         })
         .ok()?;
         if sum(&proposal) >= sum(start) - 0.0099
@@ -361,9 +383,7 @@ impl Plan<'_> {
         for start in starts {
             // Round the original value directly at the decimal boundary.
             // Multiplication by 100 can accidentally create a binary tie.
-            let Some(seed) =
-                self.make(start.map(|v| format!("{v:.2}").parse::<f64>().unwrap_or(v).max(min)))
-            else {
+            let Some(seed) = self.make(start.map(|v| round_area(v).max(min))) else {
                 continue;
             };
             if let Some(next) = self.improve(&rows, &seed, RESTART, true) {
@@ -751,7 +771,7 @@ impl Shell {
         run: impl FnOnce(&Plan<'_>, bool) -> Result<T, String>,
     ) -> Result<T, String> {
         // У стены Y задана моделью устойчивости. Перестановка меняет задачу.
-        let _angles = self.selection_scope(method);
+
         let order = if self.wall.is_some() {
             std::cmp::Ordering::Less
         } else {
@@ -871,7 +891,7 @@ impl Shell {
             method,
             uls,
             sls,
-            tracker: Default::default(),
+            tracker: std::cell::RefCell::new(rows::Tracker::new(self.early_angles(method))),
             wood: Default::default(),
         };
         Ok(plan)
@@ -1362,5 +1382,15 @@ mod repair_tests {
         assert_eq!(p[0], base[0]);
         assert_eq!(p[2], base[2]);
         assert!(Plan::above(&base, &p) && sum(&p) < sum(&first));
+    }
+}
+
+#[test]
+fn restart_rounding_preserves_decimal_ties() {
+    for k in 0..20000 {
+        let v = (k as f64 + 0.5) / 100.;
+        for x in [v, v.next_up(), v.next_down()] {
+            assert_eq!(round_area(x), format!("{x:.2}").parse::<f64>().unwrap());
+        }
     }
 }

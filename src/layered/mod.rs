@@ -165,9 +165,7 @@ impl Section {
             }
             occupied += 0.1 * sum;
             within &= sum + 1e-10 >= settings.minimum_percent * h / 10.
-                && settings
-                    .maximum_percent
-                    .is_none_or(|v| sum <= v * h / 10. + 1e-10);
+                && sum <= settings.area_limit(h) + 1e-10;
         }
         if occupied >= h {
             return Err("Площадь стержней исчерпывает сечение".into());

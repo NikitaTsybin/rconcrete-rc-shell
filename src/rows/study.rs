@@ -207,7 +207,7 @@ impl Shell {
             ..Default::default()
         };
         for angle in angles {
-            let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+            let strip = ServiceRows::new(rows, g.h, angle, g.settings.diameter_mm);
             let mut grid = vec![];
             let mut a = vec![[0.; 7]; strip.bars.len()];
             let mut b = a.clone();

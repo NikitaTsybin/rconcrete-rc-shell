@@ -200,12 +200,12 @@ fn fixed_layout_uls_witnesses_and_axial_bounds() {
             "{}: ULS",
             id(v)
         );
-        for i in 0..4 {
+        for (i, group) in r.iter().enumerate() {
             close(
                 id(v),
                 "fixed area",
                 report.areas[i],
-                r[i].iter().map(|b| b.area_cm2).sum(),
+                group.iter().map(|b| b.area_cm2).sum(),
                 1e-10,
                 0.,
             );
@@ -407,17 +407,17 @@ fn multilayer_sizing_respects_caps_and_strength_floor() {
         .wood_limit(&loads, &q.rows, WoodRule::Variable)
         .unwrap()
         .is_none_or(|x| x.passed()));
-    for i in 0..4 {
-        assert!(q.rows[i].len() <= caps[i].len());
+    for (i, cap) in caps.iter().enumerate() {
+        assert!(q.rows[i].len() <= cap.len());
         for (j, bar) in q.rows[i].iter().enumerate() {
-            assert_eq!(bar.cover_mm, caps[i][j].cover_mm);
-            assert!(bar.area_cm2 > 0. && bar.area_cm2 <= caps[i][j].area_cm2 + 1e-9);
+            assert_eq!(bar.cover_mm, cap[j].cover_mm);
+            assert!(bar.area_cm2 > 0. && bar.area_cm2 <= cap[j].area_cm2 + 1e-9);
             if j > 0 {
                 close(
                     "sizing",
                     "outer row filled",
                     q.rows[i][j - 1].area_cm2,
-                    caps[i][j - 1].area_cm2,
+                    cap[j - 1].area_cm2,
                     1e-9,
                     0.,
                 );

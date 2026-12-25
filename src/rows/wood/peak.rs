@@ -29,6 +29,7 @@ use super::*;
 // Previous maxima are seeds, not a substitute for sampling the whole circle.
 #[derive(Default)]
 pub(crate) struct Tracker {
+    defer: bool,
     hints: std::collections::BTreeMap<(u64, Duration, usize), usize>,
     seen: Vec<(RowLayout, Stage)>,
 }
@@ -38,6 +39,12 @@ enum Stage {
     Final(Option<Direction>),
 }
 impl Tracker {
+    pub(crate) fn new(early: bool) -> Self {
+        Self {
+            defer: !early,
+            ..Self::default()
+        }
+    }
     pub(crate) fn check(
         &mut self,
         shell: &Shell,
@@ -68,6 +75,7 @@ impl Tracker {
     }
     fn survey(&mut self, g: &Group, cases: &[Combined], rows: &RowLayout) -> Stage {
         let mut grid = SearchGrid {
+            early: !self.defer,
             g,
             rows,
             strips: (0..180).map(|_| None).collect(),
@@ -123,7 +131,7 @@ impl Tracker {
 fn refine(g: &Group, rows: &RowLayout, pending: &[(State, Vec<usize>)]) -> Option<Direction> {
     for (s, centers) in pending {
         let trial = |a: f64| {
-            let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
+            let strip = StripRows::new(rows, g.h, a);
             let mut q = strip.section(g, false);
             s.duration.apply(&mut q, g.settings.concrete_factors);
             q.row_equilibrium(s.f.angle(a), &strip.bars, false, None)
@@ -162,8 +170,13 @@ fn refine(g: &Group, rows: &RowLayout, pending: &[(State, Vec<usize>)]) -> Optio
     }
     None
 }
-pub(super) fn confirm_trial(g: &Group, cases: &[Combined], rows: &RowLayout) -> Option<Direction> {
-    match Tracker::default().survey(g, cases, rows) {
+pub(super) fn confirm_trial(
+    early: bool,
+    g: &Group,
+    cases: &[Combined],
+    rows: &RowLayout,
+) -> Option<Direction> {
+    match Tracker::new(early).survey(g, cases, rows) {
         Stage::Coarse(v) => refine(g, rows, &v),
         Stage::Failed(f) => Some(f),
         Stage::Final(result) => result,
@@ -181,6 +194,7 @@ pub(in crate::rows) fn confirm(
         return Some(f);
     }
     let mut grid = SearchGrid {
+        early: true,
         g,
         rows,
         strips: (0..180).map(|_| None).collect(),
@@ -211,7 +225,7 @@ pub(in crate::rows) fn confirm(
                     continue;
                 }
                 let dir = at((j as f64 + step as f64 / 10.).rem_euclid(180.));
-                let strip = StripRows::new(rows, g.h, dir.angle_rad, g.settings.diameter_mm);
+                let strip = StripRows::new(rows, g.h, dir.angle_rad);
                 let mut sec = strip.section(g, false);
                 duration.apply(&mut sec, g.settings.concrete_factors);
                 if sec
@@ -268,6 +282,7 @@ fn strain_score(state: ndm::State, h: f64, bars: &[(f64, f64)]) -> Option<f64> {
 }
 
 struct SearchGrid<'a> {
+    early: bool,
     g: &'a Group,
     rows: &'a RowLayout,
     strips: Vec<Option<(StripRows, ndm::Section)>>,
@@ -280,6 +295,7 @@ pub(crate) fn governing(
     let (g, raw) = prepare(shell, rows, d)?;
     let (cases, _) = actions(&g, &raw, rows)?;
     let mut grid = SearchGrid {
+        early: true,
         g: &g,
         rows,
         strips: (0..180).map(|_| None).collect(),
@@ -310,7 +326,7 @@ impl SearchGrid<'_> {
     fn equilibrium(&mut self, s: State, j: usize) -> Result<ndm::State, usize> {
         let a = (j as f64).to_radians();
         let (strip, sec) = self.strips[j].get_or_insert_with(|| {
-            let strip = StripRows::new(self.rows, self.g.h, a, self.g.settings.diameter_mm);
+            let strip = StripRows::new(self.rows, self.g.h, a);
             let section = strip.section(self.g, false);
             (strip, section)
         });
@@ -370,7 +386,7 @@ impl SearchGrid<'_> {
         if candidates.is_empty() {
             fallback = true;
         }
-        if angle::early() && !fallback {
+        if self.early && !fallback {
             let mut left = vec![];
             for j in candidates {
                 if !angle::bracket(self, s, j, &mut u, &mut cache)? {
@@ -413,7 +429,7 @@ impl SearchGrid<'_> {
                     centers.push(j);
                 }
             }
-            if angle::early() {
+            if self.early {
                 for j in 0..180 {
                     if u[j] > u[best] {
                         best = j
@@ -440,7 +456,7 @@ impl SearchGrid<'_> {
                 }
             }
         }
-        if angle::early() {
+        if self.early {
             for j in 0..180 {
                 if u[j] > u[best] {
                     best = j
@@ -449,8 +465,8 @@ impl SearchGrid<'_> {
         }
         // Degenerate capacity interval or unresolved plateau: no pruning.
         if fallback {
-            for j in 0..180 {
-                if u[j] < 0. {
+            for (j, &score) in u.iter().enumerate() {
+                if score < 0. {
                     self.probe(s, j, false)?;
                 }
             }
@@ -463,9 +479,11 @@ pub(super) fn check(
     g: &Group,
     rows: &RowLayout,
     data: &[State],
+    early: bool,
     last: &mut [Option<usize>],
 ) -> Option<(usize, usize)> {
     let mut grid = SearchGrid {
+        early,
         g,
         rows,
         strips: (0..180).map(|_| None).collect(),

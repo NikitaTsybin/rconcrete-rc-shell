@@ -350,7 +350,9 @@ impl Section {
                     let [lo, hi] = self.bounds(kn, tension);
                     if kn >= kl && kn <= kr && en >= lo - 1e-12 && en <= hi + 1e-12 {
                         let (new_f, new_error, new_tangent) = evaluate(en, kn);
-                        if !(new_error < error * (1. - 1e-4 * alpha)) {
+                        if new_error.partial_cmp(&(error * (1. - 1e-4 * alpha)))
+                            != Some(std::cmp::Ordering::Less)
+                        {
                             continue;
                         }
                         cached = Some((new_f, new_error, new_tangent));

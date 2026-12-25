@@ -117,12 +117,7 @@ impl Shell {
             if !durations.contains(&true) {
                 continue;
             }
-            let strip = StripRows::new(
-                rows,
-                g.h,
-                (group / 2) as f64 * std::f64::consts::FRAC_PI_2,
-                g.settings.diameter_mm,
-            );
+            let strip = StripRows::new(rows, g.h, (group / 2) as f64 * std::f64::consts::FRAC_PI_2);
             let unit = if group % 2 == 0 { 1. } else { -1. };
             let Some((k, _)) =
                 strip

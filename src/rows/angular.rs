@@ -184,21 +184,20 @@ use std::collections::HashMap;
 struct Memo {
     long_rows: Option<RowLayout>,
     long_key: (u64, usize),
-    long_values: HashMap<[u64; 3], (Vec<f64>, f64, bool, f64, bool)>,
+    long_values: HashMap<[u64; 3], RowWidths>,
     cases: HashMap<Vec<u64>, Result<CrackReport, Failure>>,
     stats: [u64; 6],
     last: Option<(u64, f64)>,
 }
 thread_local! {static MEMO:RefCell<Option<Memo>>=const{RefCell::new(None)};}
 pub(crate) fn with_crack_cache<T>(f: impl FnOnce() -> T) -> (T, [u64; 6]) {
-    struct Close;
+    struct Close(Option<Memo>);
     impl Drop for Close {
         fn drop(&mut self) {
-            MEMO.with(|m| m.replace(None));
+            MEMO.with(|m| m.replace(self.0.take()));
         }
     }
-    MEMO.with(|m| assert!(m.replace(Some(Memo::default())).is_none()));
-    let _close = Close;
+    let _close = Close(MEMO.with(|m| m.replace(Some(Memo::default()))));
     let v = f();
     (v, MEMO.with(|m| m.borrow().as_ref().unwrap().stats))
 }
@@ -306,8 +305,8 @@ fn width_peaks<E>(mut eval: impl FnMut(usize) -> Result<Point, E>) -> Result<Vec
         coarse.push(eval(j)?);
     }
     let mut points = Vec::with_capacity(90);
-    for j in 0..12 {
-        points.push(coarse[j]);
+    for (j, &point) in coarse.iter().enumerate() {
+        points.push(point);
         for offset in [3, 6, 9, 12] {
             points.push(eval(15 * j + offset)?);
         }
@@ -356,7 +355,7 @@ impl Scan<'_> {
                     continue;
                 }
                 let (x, y, z) = (l.gap[i], m.gap[i], r.gap[i]);
-                if y >= 0. || y < -0.00002 || y < x || y < z || (y == x && y == z) {
+                if !(-0.00002..0.).contains(&y) || y < x || y < z || (y == x && y == z) {
                     continue;
                 }
                 let (mut lo, mut hi) = (l.angle, r.angle);
@@ -469,9 +468,9 @@ impl Scan<'_> {
             if i + 1 == n {
                 r.angle += PI;
             }
-            for k in 0..2 {
+            for (k, &bound) in top.iter().enumerate() {
                 if local_peak(l.width[k], m.width[k], r.width[k])
-                    && m.width[k] >= 0.80 * top[k].min(1.)
+                    && m.width[k] >= 0.80 * bound.min(1.)
                 {
                     self.zoom(l, m, r, k)?;
                 }
@@ -600,13 +599,13 @@ pub(super) fn around(
 
 // One layout at a time in the existing per-element cache. Key by the exact
 // projected force pair and strip angle. Never cache failures or short width.
-pub(super) fn long_width<F: FnOnce() -> Result<(Vec<f64>, f64, bool, f64, bool), String>>(
+pub(super) fn long_width<F: FnOnce() -> Result<RowWidths, String>>(
     rows: &RowLayout,
     law: CrackLaw,
     angle: f64,
     force: [f64; 2],
     calc: F,
-) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
+) -> Result<RowWidths, String> {
     MEMO.with(|cell| {
         let mut b = cell.borrow_mut();
         let Some(m) = b.as_mut() else {
@@ -703,4 +702,15 @@ pub(super) fn local_report(
         scan.zoom(l, m, r, k).ok()?;
     }
     Some(scan.best)
+}
+
+#[test]
+fn nested_memo_restores_outer_stats() {
+    let (_, outer) = with_crack_cache(|| {
+        MEMO.with(|m| m.borrow_mut().as_mut().unwrap().stats[0] = 17);
+        let (_, inner) = with_crack_cache(|| {});
+        assert_eq!(inner[0], 0);
+    });
+    assert_eq!(outer[0], 17);
+    MEMO.with(|m| assert!(m.borrow().is_none()));
 }

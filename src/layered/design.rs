@@ -15,6 +15,7 @@ pub struct Design {
     pub iterations: usize,
 }
 struct Search<'a> {
+    wall: Option<crate::wall::Prepared>,
     shell: Shell,
     demands: &'a [Demand],
     limits: &'a RowLayout,
@@ -56,38 +57,35 @@ impl Search<'_> {
     }
     // Повторно используем только расчёт устойчивости стены из основной библиотеки.
     // Вертикальная арматура на каждой грани должна располагаться в одном ряду.
-    fn corrected(&self, d: Demand, a: Areas) -> Result<[(Load, bool); 4], String> {
+    fn corrected(&self, i: usize, a: Areas) -> Result<[(Load, bool); 4], String> {
+        let d = self.demands[i];
         let mut out = [
             (d.design, false),
             (d.design_long, true),
             (Load::default(), false),
             (Load::default(), true),
         ];
-        if self.shell.wall.is_some()
-            && self.shell.settings.wall_height
-            && (d.design.n[1] < 0. || d.design_long.n[1] < 0.)
-        {
-            let s = self.shell.strip(d, a, std::f64::consts::FRAC_PI_2)?;
-            out[0].0.m[1] = s.design[1];
-            out[1].0.m[1] = s.design_long[1];
-            if let Some(v) = s.design_reverse {
-                out[2].0 = d.design;
-                out[2].0.m[1] = v[1];
-            }
-            if let Some(v) = s.design_long_reverse {
-                out[3].0 = d.design_long;
-                out[3].0.m[1] = v[1];
+        if let Some(wall) = &self.wall {
+            if d.design.n[1] < 0. || d.design_long.n[1] < 0. {
+                for (k, effect) in wall.moments(i, a)?.into_iter().enumerate() {
+                    if let Some(my) = effect {
+                        out[k].0 = if k % 2 == 1 { d.design_long } else { d.design };
+                        out[k].0.m[1] = my;
+                    }
+                }
             }
         }
         Ok(out)
     }
     fn check_strength(&self, a: Areas, indices: &[usize], fast: bool) -> Result<(), usize> {
+        let Some(&first) = indices.first() else {
+            return Ok(());
+        };
         let Ok(s) = self.section(a) else {
-            return Err(indices[0]);
+            return Err(first);
         };
         for &i in indices {
-            let d = self.demands[i];
-            let Ok(loads) = self.corrected(d, a) else {
+            let Ok(loads) = self.corrected(i, a) else {
                 return Err(i);
             };
             for (f, long) in loads {
@@ -124,8 +122,7 @@ impl Search<'_> {
         let mut next = a;
         let mut ids = [None; 4];
         for &i in idx {
-            let d = self.demands[i];
-            let cases = match self.corrected(d, a) {
+            let cases = match self.corrected(i, a) {
                 Ok(v) => v,
                 Err(e) => {
                     // Устойчивость определяется фактическими площадями Y.
@@ -206,8 +203,8 @@ impl Search<'_> {
         Ok((next, ids))
     }
     fn adjust(&self, a: Areas, mut next: Areas) -> Result<Areas, String> {
-        for j in 0..4 {
-            next[j] = next[j].min(self.max[j]);
+        for (v, cap) in next.iter_mut().zip(self.max) {
+            *v = v.min(cap);
         }
         if next == a {
             // Активная группа заполнена. Рост остальных может изменить
@@ -511,21 +508,31 @@ pub(crate) fn design_above(
         {
             return Err("Неверные параметры рядов".into());
         }
-        if shell.wall.is_some() && !shell.second_order && i >= 2 && limits[i].len() != 1 {
+        if shell.wall.is_some()
+            && !shell.second_order
+            && i >= 2
+            && limits[i]
+                .iter()
+                .any(|r| r.cover_mm != limits[i][0].cover_mm)
+        {
             return Err(
-                "Для устойчивости пока поддерживается один вертикальный ряд на грань".into(),
+                "Для устойчивости пока поддерживается одна отметка вертикальных рядов на грань"
+                    .into(),
             );
         }
         min[i] = (shell.thickness_mm * shell.settings.minimum_percent / 10.)
             .max(bg[i].map_or(0., |b| b.area_cm2))
             .max(floor[i]);
-        max[i] = (shell.thickness_mm * shell.settings.maximum_percent.unwrap_or(100.) / 10.)
+        max[i] = shell
+            .settings
+            .area_limit(shell.thickness_mm)
             .min(limits[i].iter().map(|b| b.area_cm2).sum());
         if min[i] <= 0. || min[i] > max[i] {
             return Err("Проверьте минимальные и максимальные площади".into());
         }
     }
     let search = Search {
+        wall: crate::wall::Prepared::new(&shell, demands)?,
         shell,
         demands,
         limits,

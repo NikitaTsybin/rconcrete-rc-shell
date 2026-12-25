@@ -78,10 +78,11 @@ fn prepare_limits(
             if !r.area_cm2.is_finite()
                 || r.area_cm2 <= 0.
                 || !r.cover_mm.is_finite()
-                || r.cover_mm <= last
+                || r.cover_mm <= 0.
+                || r.cover_mm < last
                 || r.cover_mm >= shell.thickness_mm / 2.
             {
-                return Err(format!("Группа {}: нужны положительные площади и возрастающие привязки до середины сечения",i+1));
+                return Err(format!("Группа {}: нужны положительные площади и положительные неубывающие привязки до середины сечения",i+1));
             }
             last = r.cover_mm;
         }
@@ -130,25 +131,37 @@ pub(crate) fn effects(
     Ok(actions(&g, &c, rows)?.1)
 }
 pub(crate) use wood::governing;
-struct StripRows {
+// Strength checks only need geometry. Keep bond data out of their hot path.
+type StripRows = Projection<()>;
+type ServiceRows = Projection<Vec<f64>>;
+struct Projection<P> {
     // Effective layers in the inclined strip, exterior rows first on each face.
     bars: Vec<(f64, f64)>,
     split: usize,
-    diameter: [f64; 2],
+    perimeters: P,
     cover: [f64; 2],
 }
 
-impl StripRows {
-    fn new(rows: &RowLayout, h: f64, theta: f64, default_diameter: f64) -> Self {
+type RowWidths = (Vec<f64>, f64, bool, f64, bool);
+impl<P> Projection<P> {
+    fn section(&self, g: &Group, service: bool) -> ndm::Section {
+        g.settings
+            .section(g.h, self.cover[0], self.cover[1], service)
+    }
+
+    fn project(
+        rows: &RowLayout,
+        h: f64,
+        theta: f64,
+        mut perimeters: P,
+        mut add: impl FnMut(&mut P, usize, f64, &BarRow),
+    ) -> Self {
         let mut bars = Vec::with_capacity(rows.iter().map(Vec::len).sum());
         let mut split = 0;
-        let mut diameter = [0.; 2];
         let mut cover = [f64::INFINITY; 2];
         let c = theta.cos().powi(2);
         let s = theta.sin().powi(2);
-        for face in 0..2 {
-            let mut total = 0.;
-            let mut perimeter = 0.;
+        for (face, outer) in cover.iter_mut().enumerate() {
             // Each physical layer keeps its own elevation. Projection changes
             // the area only. The equivalent diameter is used for bond spacing,
             // never for the strain, force or moment of a layer.
@@ -158,15 +171,16 @@ impl StripRows {
                     if a < 1e-14 {
                         continue;
                     }
-                    total += a;
-                    perimeter += a / row.diameter_mm.unwrap_or(default_diameter);
                     let d = row.cover_mm;
-                    cover[face] = cover[face].min(d);
-                    bars.push((a, if face == 0 { d - h / 2. } else { h / 2. - d }));
+                    *outer = outer.min(d);
+                    let z = if face == 0 { d - h / 2. } else { h / 2. - d };
+                    // Keep equal elevations distinct and in input order.
+                    let pos = split
+                        + bars[split..].partition_point(|&(_, t): &(f64, f64)| t.abs() >= z.abs());
+                    bars.insert(pos, (a, z));
+                    add(&mut perimeters, pos, a, row);
                 }
             }
-            bars[split..].sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-            diameter[face] = equivalent_diameter(total, perimeter);
             if face == 0 {
                 split = bars.len()
             }
@@ -175,13 +189,42 @@ impl StripRows {
             bars,
             split,
             cover,
-            diameter,
+            perimeters,
         }
     }
+}
 
-    fn section(&self, g: &Group, service: bool) -> ndm::Section {
-        g.settings
-            .section(g.h, self.cover[0], self.cover[1], service)
+impl StripRows {
+    fn new(rows: &RowLayout, h: f64, theta: f64) -> Self {
+        Self::project(rows, h, theta, (), |_, _, _, _| {})
+    }
+}
+impl ServiceRows {
+    fn new(rows: &RowLayout, h: f64, theta: f64, default_diameter: f64) -> Self {
+        let bond = Vec::with_capacity(rows.iter().map(Vec::len).sum());
+        Self::project(rows, h, theta, bond, |values, pos, a, row| {
+            values.insert(pos, a / row.diameter_mm.unwrap_or(default_diameter));
+        })
+    }
+
+    fn tension(&self, e: f64, k: f64) -> ([f64; 2], [f64; 2]) {
+        let mut area = [0.; 2];
+        let mut perimeter = [0.; 2];
+        for (i, &(a, z)) in self.bars.iter().enumerate() {
+            if e + k * z > 0. {
+                let f = usize::from(i >= self.split);
+                area[f] += a;
+                perimeter[f] += self.perimeters[i];
+            }
+        }
+        let diameter = std::array::from_fn(|f| {
+            if perimeter[f] > 0. {
+                equivalent_diameter(area[f], perimeter[f])
+            } else {
+                0.
+            }
+        });
+        (area, diameter)
     }
 
     fn widths(
@@ -191,7 +234,7 @@ impl StripRows {
         grid: &mut Vec<Option<[f64; 3]>>,
         law: CrackLaw,
         #[allow(unused_variables, unused_mut)] mut probe: Option<&mut Vec<[f64; 7]>>,
-    ) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
+    ) -> Result<RowWidths, String> {
         self.traced(g, load, grid, law, probe, None)
     }
     fn traced(
@@ -202,7 +245,7 @@ impl StripRows {
         law: CrackLaw,
         #[allow(unused_variables, unused_mut)] mut probe: Option<&mut Vec<[f64; 7]>>,
         trace: Option<&mut Option<angular::Trace>>,
-    ) -> Result<(Vec<f64>, f64, bool, f64, bool), String> {
+    ) -> Result<RowWidths, String> {
         let mut out = vec![0.; self.bars.len()];
         if load.iter().all(|v| v.abs() < 1e-10) {
             return Ok((out, 0., false, -1., false));
@@ -298,12 +341,7 @@ impl StripRows {
                 }
             }
         };
-        let mut at = [0.; 2];
-        for (i, &(a, z)) in self.bars.iter().enumerate() {
-            if state.e + state.k * z > 0. {
-                at[usize::from(i >= self.split)] += a
-            }
-        }
+        let (at, diameter) = self.tension(state.e, state.k);
         #[cfg(test)]
         let reduced = probe
             .as_ref()
@@ -313,14 +351,13 @@ impl StripRows {
             let sigma = sec.steel(state.e + state.k * z);
             let sigma_crc = sec.steel(crc.e + crc.k * z);
             let width = row_width(
-                self.diameter[f],
+                diameter[f],
                 g.h,
                 at[f],
                 g.h / 2. - z.abs(),
                 phi3,
                 pre,
-                sigma_crc,
-                sigma,
+                [sigma_crc, sigma],
             );
             out[i] = width;
             #[cfg(test)]
@@ -347,8 +384,7 @@ impl StripRows {
                     plain,
                     width / ps,
                     width / ps * (1. - 0.8 * lambda).clamp(0.2, 1.),
-                    0.5 * nominal * ps * sigma.max(0.) / 200000.
-                        * (10. * self.diameter[f]).max(100.),
+                    0.5 * nominal * ps * sigma.max(0.) / 200000. * (10. * diameter[f]).max(100.),
                     with_stress,
                 ];
             }
@@ -389,7 +425,7 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
     }
     for &(id, f, duration) in &states {
         for angle in f.principal_angles() {
-            let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+            let strip = StripRows::new(rows, g.h, angle);
             let mut q = strip.section(g, false);
             duration.apply(&mut q, g.settings.concrete_factors);
             if q.row_equilibrium(f.angle(angle), &strip.bars, false, None)
@@ -403,7 +439,7 @@ fn strength(g: &Group, cases: &[Combined], rows: &RowLayout, angles: &[f64]) -> 
         }
     }
     for &angle in angles {
-        let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+        let strip = StripRows::new(rows, g.h, angle);
         let sec = strip.section(g, false);
         for &(id, f, duration) in &states {
             let mut q = sec;
@@ -442,7 +478,7 @@ fn service_scan(
 ) -> Result<CrackReport, String> {
     let mut report = CrackReport::default();
     for &angle in angles {
-        let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+        let strip = ServiceRows::new(rows, g.h, angle, g.settings.diameter_mm);
         let mut grid = vec![];
         for (case_index, c) in cases.iter().enumerate() {
             let mut peak = 0.0_f64;
@@ -538,10 +574,7 @@ impl Shell {
         };
         let areas = totals(rows);
         let min = g.settings.minimum_percent * g.h / 10.;
-        let max = g
-            .settings
-            .maximum_percent
-            .map_or(f64::INFINITY, |p| p * g.h / 10.);
+        let max = g.settings.area_limit(g.h);
         Ok(Verification {
             warnings: self.layout_warnings(areas),
             areas,
@@ -1189,7 +1222,7 @@ mod tests {
                 },
             ]
         });
-        let cut = StripRows::new(&r, 1100., std::f64::consts::FRAC_PI_4, 32.);
+        let cut = ServiceRows::new(&r, 1100., std::f64::consts::FRAC_PI_4, 32.);
         assert_eq!(cut.split, 4);
         assert_eq!(cut.bars.len(), 8);
         let expected = [
@@ -1220,10 +1253,35 @@ mod tests {
         }
         assert!((n - exact[0]).abs() < 1e-6 && (m - exact[1]).abs() < 1e-4);
         for theta in [0., std::f64::consts::FRAC_PI_2] {
-            assert_eq!(StripRows::new(&r, 1100., theta, 32.).bars.len(), 4);
+            assert_eq!(ServiceRows::new(&r, 1100., theta, 32.).bars.len(), 4);
         }
     }
 
+    #[test]
+    fn inclined_strip_uses_current_tensile_rows_on_each_face() {
+        let row = |a, c, d| BarRow {
+            cover_mm: c,
+            area_cm2: a,
+            diameter_mm: Some(d),
+        };
+        let rows = [
+            vec![row(10., 35., 12.), row(4., 100., 32.)],
+            vec![row(6., 35., 20.)],
+            vec![row(12., 35., 16.)],
+            vec![row(8., 70., 28.)],
+        ];
+        let strip = ServiceRows::new(&rows, 300., std::f64::consts::FRAC_PI_4, 16.);
+        // z=-50 is exactly neutral. Both rows at z=-115 contribute.
+        let (a, d) = strip.tension(-50., -1.);
+        assert!((a[0] - 11.).abs() < 1e-10 && a[1] == 0.);
+        assert!((d[0] - 22. / (10. / 12. + 12. / 16.)).abs() < 1e-10 && d[1] == 0.);
+        // The same layout at another load activates the second row too.
+        let (a, d) = strip.tension(0., -1.);
+        assert!((a[0] - 13.).abs() < 1e-10);
+        assert!((d[0] - 26. / (10. / 12. + 12. / 16. + 4. / 32.)).abs() < 1e-10);
+        let (_, d) = strip.tension(-100., 1.);
+        assert!((d[1] - 20.).abs() < 1e-10 && d[0] == 0.);
+    }
     #[test]
     fn face_specific_perimeters_use_exact_steel_and_angle() {
         let plan = sketch();
@@ -1234,13 +1292,13 @@ mod tests {
         assert!((a[0][0].area_cm2 - cap).abs() < 1e-12);
         assert!((a[0][1].area_cm2 - (32. - cap)).abs() < 1e-12);
         for angle in [0., std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_2] {
-            let strip = StripRows::new(&a, 300., angle, 10.);
+            let strip = ServiceRows::new(&a, 300., angle, 10.);
             let x = angle.cos().powi(2);
             let y = angle.sin().powi(2);
             let d1 = (32. * x + 19. * y) / ((cap / 16. + (32. - cap) / 28.) * x + 19. * y / 28.);
             let d2 = (18. * x + 20. * y) / (18. * x / 16. + 20. * y / 28.);
-            assert!((strip.diameter[0] - d1).abs() < 1e-10);
-            assert!((strip.diameter[1] - d2).abs() < 1e-10);
+            assert!((strip.tension(0.001, 0.).1[0] - d1).abs() < 1e-10);
+            assert!((strip.tension(0.001, 0.).1[1] - d2).abs() < 1e-10);
         }
         let edge = allocate(&plan, [2010, 2011, 300, 300]);
         assert_eq!(edge[0].len(), 1);
@@ -1250,7 +1308,7 @@ mod tests {
     #[test]
     fn shared_boundary_scan_preserves_each_ray() {
         let rows = allocate(&sketch(), [3550, 3800, 1210, 924]);
-        let strip = StripRows::new(&rows, 300., 1.12, 28.);
+        let strip = ServiceRows::new(&rows, 300., 1.12, 28.);
         let sec = Settings {
             concrete: 5,
             ..Default::default()

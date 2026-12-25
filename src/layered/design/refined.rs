@@ -319,6 +319,7 @@ mod tests {
             ]
         });
         let job = Search {
+            wall: None,
             shell: Shell::plate(300., Settings::default()),
             demands: &[],
             limits: &limits,

@@ -1,27 +1,13 @@
 //! Касательная по углу полосы. Все производные по радианам.
 use super::*;
 
-thread_local! {
-    static EARLY:std::cell::Cell<Option<bool>>=const {std::cell::Cell::new(None)};
-}
-
 impl Shell {
-    pub(crate) fn selection_scope(&self, method: DesignMethod) -> impl Drop {
-        struct Reset(Option<bool>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                EARLY.set(self.0)
-            }
+    pub(crate) fn early_angles(&self, method: DesignMethod) -> bool {
+        match method {
+            DesignMethod::Combined => true,
+            DesignMethod::Angular => self.wall.is_none(),
+            _ => false,
         }
-        let saved = EARLY.get();
-        if saved.is_none() {
-            EARLY.set(Some(match method {
-                DesignMethod::Combined => true,
-                DesignMethod::Angular => self.wall.is_none(),
-                _ => false,
-            }));
-        }
-        Reset(saved)
     }
     /// Только для внешней проверки результата по прочности.
     pub fn dense_check(&self, d: &[Demand], r: &RowLayout) -> Result<Option<Direction>, String> {
@@ -45,7 +31,7 @@ fn force_rate(f: [f64; 3], s2: f64, c2: f64) -> f64 {
 // Одно решение НДМ. Производные e и k получаем из уже известной точки.
 fn point(g: &Group, rows: &RowLayout, s: State, a: f64) -> Result<Option<Point>, Direction> {
     let angle = a.rem_euclid(std::f64::consts::PI);
-    let strip = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+    let strip = StripRows::new(rows, g.h, angle);
     let mut sec = strip.section(g, false);
     s.duration.apply(&mut sec, g.settings.concrete_factors);
     let st = sec
@@ -80,7 +66,7 @@ fn gradient(
     for (j, group) in rows.iter().enumerate() {
         let dw = if j < 2 { -s2 } else { s2 };
         for r in group {
-            let z = (r.cover_mm - 0.5 * g.h) * if j % 2 == 0 { 1. } else { -1. };
+            let z = (r.cover_mm - 0.5 * g.h) * if j.is_multiple_of(2) { 1. } else { -1. };
             let e = st.e + st.k * z;
             let df = 100. * r.area_cm2 * dw * (sec.steel(e) - sec.concrete(e, false));
             dn -= df;
@@ -128,9 +114,6 @@ fn gradient(
     })
 }
 
-pub(super) fn early() -> bool {
-    EARLY.get().unwrap_or(true)
-}
 // Сохраняем целые углы для повторных проверок в оптимизаторе площадей.
 // Производную считаем из тех же решений, что и на сетке 15°.
 pub(super) fn bracket(
@@ -140,7 +123,7 @@ pub(super) fn bracket(
     u: &mut [f64; 180],
     cache: &mut [Option<ndm::State>; 180],
 ) -> Result<bool, usize> {
-    if j % 90 == 0 || s.f.m == [0.; 3] {
+    if j.is_multiple_of(90) || s.f.m == [0.; 3] {
         return Ok(false);
     }
     let mut at = |i: usize| -> Result<Option<Point>, usize> {
@@ -221,7 +204,7 @@ pub(super) fn bracket(
 // Оба края уже ограничены целыми градусами. На смене определяющей
 // ветви, у осей и при вырождении передаём интервал прежнему поиску.
 fn solve(g: &Group, rows: &RowLayout, s: State, j: usize) -> Result<Option<Point>, Direction> {
-    if j % 90 == 0 || s.f.m == [0.; 3] {
+    if j.is_multiple_of(90) || s.f.m == [0.; 3] {
         return Ok(None);
     }
     let center = (j as f64).to_radians();
@@ -310,10 +293,8 @@ mod tests {
             (slab, DesignMethod::Angular, true),
             (slab, DesignMethod::Combined, true),
         ] {
-            let _guard = shell.selection_scope(method);
-            assert_eq!(early(), want);
+            assert_eq!(shell.early_angles(method), want);
         }
-        assert_eq!(EARLY.get(), None);
     }
     #[test]
     fn angle_derivative_multilayer() {
@@ -398,6 +379,7 @@ mod tests {
         assert!((p.angle - theta).abs() < 0.0001_f64.to_radians());
         assert!(solve(&g, &rows, state, 90).unwrap().is_none());
         let mut grid = SearchGrid {
+            early: true,
             g: &g,
             rows: &rows,
             strips: (0..180).map(|_| None).collect(),

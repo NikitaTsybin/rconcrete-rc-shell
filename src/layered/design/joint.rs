@@ -71,7 +71,7 @@ impl Refinement {
 }
 
 fn stage(k: usize) -> Stage {
-    if k % 2 == 0 {
+    if k.is_multiple_of(2) {
         Stage::Design
     } else {
         Stage::Sustained
@@ -141,18 +141,10 @@ impl Search<'_> {
     // Градиент усиленного My. D = Db + Ds (1 − Db/Dref).
     fn wall_grad(&self, a: Areas, i: usize, k: usize) -> Option<Areas> {
         let mut v = [0.; 4];
-        if self.shell.second_order || self.shell.wall.is_none() {
+        let Some(wall) = &self.wall else {
             return Some(v);
-        }
-        let st = self
-            .shell
-            .strip(self.demands[i], a, std::f64::consts::FRAC_PI_2)
-            .ok()?;
-        if let Some(w) = st
-            .wall_effects
-            .iter()
-            .find(|w| w.long_term == (k % 2 == 1) && w.reverse == (k >= 2))
-        {
+        };
+        if let Some(w) = wall.effects(i, a).ok()?[k] {
             let h = self.shell.thickness_mm / 1000.;
             let s = self.shell.settings;
             let ds = [s.asby, s.asty].map(|d| 14000. * (h / 2. - d / 1000.).powi(2));
@@ -178,7 +170,7 @@ impl Search<'_> {
                 .find(|(_, r)| r.group == j)?;
             let mut b = jac.bars[idx];
             if let Some(n) = self.limits[j].get(r.index + 1).filter(|_| right[j]) {
-                let t = (1. - 2. * n.cover_mm / s.h) * if j % 2 == 0 { -1. } else { 1. };
+                let t = (1. - 2. * n.cover_mm / s.h) * if j.is_multiple_of(2) { -1. } else { 1. };
                 let bar = Row { t, ..*r };
                 let m = s.material(st);
                 let mut df = kernel::stress_at(c.q, t, m).map(|x| -x);
@@ -213,7 +205,7 @@ impl Search<'_> {
     fn candidates(&self, s: &Section, a: Areas, active: &[usize]) -> Vec<Case> {
         let mut top = [(0., None); 6];
         for &i in active {
-            let Ok(loads) = self.corrected(self.demands[i], a) else {
+            let Ok(loads) = self.corrected(i, a) else {
                 continue;
             };
             for (k, (f, _)) in loads.into_iter().enumerate() {
@@ -378,7 +370,7 @@ impl Search<'_> {
         let sec = self.section(a).ok()?;
         let mut ok = true;
         for c in cases {
-            let loads = self.corrected(self.demands[c.i], a).ok()?;
+            let loads = self.corrected(c.i, a).ok()?;
             let goal = sec.target(loads[c.k].0).ok()?;
             let sol = sec.newton(goal, sec.material(stage(c.k)), c.q)?;
             c.q = sol.q;
@@ -480,7 +472,7 @@ impl Search<'_> {
                 let Ok(sec) = self.section(best) else {
                     break;
                 };
-                let Ok(loads) = self.corrected(self.demands[i], best) else {
+                let Ok(loads) = self.corrected(i, best) else {
                     break;
                 };
                 let mut extra = None;
@@ -498,7 +490,7 @@ impl Search<'_> {
                 }
                 cases.push(Case { i, k, q: [0.; 6] });
                 for c in &mut cases {
-                    let Ok(loads) = self.corrected(self.demands[c.i], base) else {
+                    let Ok(loads) = self.corrected(c.i, base) else {
                         return (accepted, None);
                     };
                     let Ok(r) = start.strength(loads[c.k].0, c.k % 2 == 1) else {
@@ -579,6 +571,69 @@ mod tests {
         }
     }
     #[test]
+    fn prepared_wall_matches_strip_for_each_sign_and_duration() {
+        let shell = Shell::wall(
+            300.,
+            Settings {
+                wall_height: true,
+                wall_height_mm: Some(4250.),
+                asby: 70.,
+                asty: 62.,
+                concrete: 5,
+                ..Default::default()
+            },
+            4.25,
+            3.4,
+        );
+        let mut d = demand(Load {
+            n: [-500., -2700., 100.],
+            m: [3., 0., 1.],
+        });
+        d.design_long = Load {
+            n: [0., -1800., 0.],
+            m: [0., 0., 0.],
+        };
+        let demands = [
+            d,
+            Demand {
+                id: 2,
+                design: Load {
+                    m: [3., -140., 1.],
+                    ..d.design
+                },
+                ..d
+            },
+        ];
+        let limits = from_fn(|j| vec![row(100., [45., 45., 70., 62.][j])]);
+        let job = Search {
+            wall: crate::wall::Prepared::new(&shell, &demands).unwrap(),
+            shell,
+            demands: &demands,
+            limits: &limits,
+            min: [3.; 4],
+            max: [100.; 4],
+            bg: [None; 4],
+        };
+        for a in [[12., 8., 14., 21.], [12., 8., 5., 4.], [12., 8., 14., 21.]] {
+            for (i, d) in demands.iter().enumerate() {
+                let v = shell.strip(*d, a, std::f64::consts::FRAC_PI_2).unwrap();
+                let out = job.corrected(i, a).unwrap();
+                for (k, y) in [
+                    Some(v.design),
+                    Some(v.design_long),
+                    v.design_reverse,
+                    v.design_long_reverse,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    assert!((out[k].0.m[1] - y.map_or(0., |p| p[1])).abs() < 1e-10);
+                }
+            }
+        }
+        assert!(job.check_strength([0.; 4], &[], false).is_ok());
+    }
+    #[test]
     fn moment_and_deformation_gradients_of_wall() {
         let shell = Shell::wall(
             300.,
@@ -600,6 +655,7 @@ mod tests {
             m: [3., 40., 1.],
         })];
         let job = Search {
+            wall: crate::wall::Prepared::new(&shell, &demands).unwrap(),
             shell,
             demands: &demands,
             limits: &limits,
@@ -607,7 +663,7 @@ mod tests {
             max: [100.; 4],
             bg: [None; 4],
         };
-        let f = |v: Areas| job.corrected(demands[0], v).unwrap()[0].0;
+        let f = |v: Areas| job.corrected(0, v).unwrap()[0].0;
         let q = |v: Areas| job.section(v).unwrap().strength(f(v), false).unwrap().q;
         let sec = job.section(a).unwrap();
         let grad = job.wall_grad(a, 0, 0).unwrap();
@@ -631,8 +687,8 @@ mod tests {
             hi[j] += h;
             lo[j] -= h;
             assert!((grad[j] - (f(hi).m[1] - f(lo).m[1]) / (2. * h)).abs() < 1e-8);
-            for k in 0..6 {
-                assert!((dq[j][k] - (q(hi)[k] - q(lo)[k]) / (2. * h)).abs() < 1e-7);
+            for (k, &v) in dq[j].iter().enumerate() {
+                assert!((v - (q(hi)[k] - q(lo)[k]) / (2. * h)).abs() < 1e-7);
             }
         }
     }
@@ -653,6 +709,7 @@ mod tests {
         };
         let demands = [demand(f)];
         let job = Search {
+            wall: crate::wall::Prepared::new(&shell, &demands).unwrap(),
             shell,
             demands: &demands,
             limits: &limits,

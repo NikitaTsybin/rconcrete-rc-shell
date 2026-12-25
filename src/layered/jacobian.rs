@@ -20,7 +20,7 @@ fn plane(q: State, i: usize) -> [f64; 3] {
     ]
 }
 fn average(j: usize) -> f64 {
-    if j % 2 == 0 {
+    if j.is_multiple_of(2) {
         1. / (j + 1) as f64
     } else {
         0.
@@ -50,7 +50,7 @@ fn moments(x: f64, y: f64, vx: f64, vy: f64) -> ([[f64; 2]; 3], [[f64; 3]; 4]) {
             (prev, curr) = (curr, ((2. * n + 1.) * a * curr - (n + 1.) * b * prev) / n);
         }
         let mut w = [0.; 4];
-        for j in 0..4 {
+        for j in 0usize..4 {
             let product = |x1: f64, d1: f64, x2: f64, d2: f64| {
                 (x1 * x2 * m[j] + (x1 * d2 + x2 * d1) * m[j + 1] + d1 * d2 * m[j + 2]) / r.powi(3)
             };
@@ -95,11 +95,17 @@ fn moments(x: f64, y: f64, vx: f64, vy: f64) -> ([[f64; 2]; 3], [[f64; 3]; 4]) {
     };
     let (left, right) = (endpoint(-1., l), endpoint(1., h));
     let mut last = [0., 0.];
-    for j in 0..4 {
+    for j in 0usize..4 {
         // dn/du = v P e1. Первый столбец P через интегрирование
         // по частям, второй из симметрии и следа 1/r.
         let entry = |i: usize| {
-            (0.5 * (right[i] - if j % 2 == 0 { left[i] } else { -left[i] }) - j as f64 * last[i])
+            (0.5 * (right[i]
+                - if j.is_multiple_of(2) {
+                    left[i]
+                } else {
+                    -left[i]
+                })
+                - j as f64 * last[i])
                 / v
         };
         let (xx, xy) = (entry(0), entry(1));

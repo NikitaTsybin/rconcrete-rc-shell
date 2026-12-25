@@ -4,7 +4,7 @@ use super::*;
 // равна нулю, поэтому у неё нет информации о приближении к границе.
 pub(super) fn onset_slope(scan: &Scan, f: Forces, a: f64) -> Option<f64> {
     let g = scan.g;
-    let strip = StripRows::new(scan.rows, g.h, a, g.settings.diameter_mm);
+    let strip = ServiceRows::new(scan.rows, g.h, a, g.settings.diameter_mm);
     let sec = strip.section(g, true);
     let st = sec.trial_state(f.angle(a), &strip.bars)?;
     let [de, dq] = equilibrium(system(
@@ -35,7 +35,7 @@ fn rate(f: [f64; 3], a: f64) -> f64 {
 // Симметричная касательная для пары (N,-M/h), неизвестные e и q=κh.
 fn system(
     sec: ndm::Section,
-    strip: &StripRows,
+    strip: &ServiceRows,
     rows: &RowLayout,
     a: f64,
     st: ndm::State,
@@ -84,7 +84,7 @@ fn bound(x: (f64, f64), lo: (f64, f64), hi: (f64, f64), tag: &mut u64) -> (f64, 
         x
     }
 }
-fn widths(scan: &Scan, strip: &StripRows, a: f64, f: Forces) -> Option<Vec<Value>> {
+fn widths(scan: &Scan, strip: &ServiceRows, a: f64, f: Forces) -> Option<Vec<Value>> {
     let mut trace = None;
     let g = scan.g;
     let h = g.h;
@@ -146,11 +146,12 @@ fn widths(scan: &Scan, strip: &StripRows, a: f64, f: Forces) -> Option<Vec<Value
     };
     let mut at = [(0., 0.); 2];
     let mut dd = [0.; 2];
+    let mut diameter = [0.; 2];
     let (sn, cs) = a.sin_cos();
     for face in 0..2 {
         let mut per = 0.;
         let mut dper = 0.;
-        let mut da = 0.;
+
         for (index, v, d) in [
             (face, cs * cs, -2. * sn * cs),
             (face + 2, sn * sn, 2. * sn * cs),
@@ -159,18 +160,21 @@ fn widths(scan: &Scan, strip: &StripRows, a: f64, f: Forces) -> Option<Vec<Value
                 let area = r.area_cm2;
                 let diam = r.diameter_mm.unwrap_or(g.settings.diameter_mm);
                 let z = (r.cover_mm - h / 2.) * if face == 0 { 1. } else { -1. };
-                per += v * area / diam;
-                dper += d * area / diam;
-                da += d * area;
+
                 let positive = state.e + state.k * z > 0.;
                 tag = tag.wrapping_mul(2) + u64::from(positive);
-                if positive {
+                if positive && v * area >= 1e-14 {
+                    per += v * area / diam;
+                    dper += d * area / diam;
                     at[face].0 += v * area;
                     at[face].1 += d * area;
                 }
             }
         }
-        dd[face] = (da - strip.diameter[face] * dper) / per;
+        if per > 0. {
+            diameter[face] = equivalent_diameter(at[face].0, per);
+            dd[face] = (at[face].1 - diameter[face] * dper) / per;
+        }
     }
     let stress = |st: ndm::State, ds: [f64; 2], z: f64| {
         let s = 200000. * (st.e + st.k * z);
@@ -206,7 +210,7 @@ fn widths(scan: &Scan, strip: &StripRows, a: f64, f: Forces) -> Option<Vec<Value
             &mut active,
         );
         let (area, da) = at[face];
-        let (diam, dd) = (strip.diameter[face], dd[face]);
+        let (diam, dd) = (diameter[face], dd[face]);
         let raw = 5. * height * diam / area;
         let dr = 5. * (dh * diam + height * dd) / area - raw * da / area;
         let lower = if diam > 10. {
@@ -239,7 +243,7 @@ fn peak(scan: &Scan, angle: f64, k: usize) -> Option<Value> {
     if (2. * a).sin().abs() < 1e-6 || scan.law != CrackLaw::FullTension {
         return None;
     }
-    let strip = StripRows::new(scan.rows, scan.g.h, a, scan.g.settings.diameter_mm);
+    let strip = ServiceRows::new(scan.rows, scan.g.h, a, scan.g.settings.diameter_mm);
     let long = widths(scan, &strip, a, scan.case.long[0])?;
     let full = if k == 1 {
         widths(scan, &strip, a, scan.case.norm[0])?
@@ -402,7 +406,7 @@ mod tests {
             for i in 0..180 {
                 let a = (i as f64 + 0.38).to_radians();
                 let step = 1e-5;
-                for k in 0..2 {
+                for (k, length) in lengths.iter_mut().enumerate() {
                     let Some(v) = peak(&scan, a, k) else { continue };
                     let l = scan.at(a - step).unwrap();
                     let r = scan.at(a + step).unwrap();
@@ -411,7 +415,7 @@ mod tests {
                     let delta = ((r.width[k] - l.width[k]) / (2. * step) - v.d).abs();
                     assert!(delta < 0.0001, "{i} {k} {v:?} {delta}");
                     count += 1;
-                    lengths[k] += 1;
+                    *length += 1;
                     error = error.max(delta);
                 }
             }

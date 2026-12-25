@@ -97,7 +97,7 @@ impl Section {
             let f = self.response(q, m);
             let r: State = std::array::from_fn(|i| offset[i] + k * goal[i] - f[i]);
             let size = r.iter().map(|x| x.abs()).fold(0., f64::max);
-            if !size.is_finite() || !(k > 0.) {
+            if !size.is_finite() || !k.is_finite() || k <= 0. {
                 return None;
             }
             if size <= tol * k
@@ -272,7 +272,8 @@ impl Section {
             }
         }
         let before = upper.ok_or("ПС2: равновесие до образования трещины не подтверждено")?;
-        let (angle_rad, face) = onset(before.q).ok_or("ПС2: нет подтверждённой границы")?;
+        let (angle_rad, face) = limit::governing(before.q.map(|v| v * (1. + 1e-9)), true)
+            .ok_or("ПС2: нет подтверждённой границы")?;
         if !valid(&before) || hi - lo > 1e-7 * hi {
             return Err("ПС2: не удалось уточнить предел растяжения".into());
         }

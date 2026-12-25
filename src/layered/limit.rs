@@ -5,7 +5,36 @@ fn face(q: State, sign: f64, side: f64) -> [f64; 3] {
     [(x + y) / 2., (x - y) / 2., g / 2.]
 }
 
-/// Возвращает направление нормали и грань при достижении границы.
+/// Для отчёта ищем первую точку достижения предела на луче деформаций.
+/// Умножение q на положительный коэффициент сохраняет отношение деформаций
+/// граней в каждом направлении. Критерий вдоль такого луча монотонен.
+pub(super) fn governing(q: State, tension: bool) -> Option<(f64, i8)> {
+    let mut hit = boundary(q, tension)?;
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..44 {
+        let t = (lo + hi) / 2.;
+        if let Some(p) = boundary(q.map(|v| v * t), tension) {
+            hit = p;
+            hi = t;
+        } else {
+            lo = t;
+        }
+    }
+    let (angle, side) = hit;
+    let (s, c) = angle.sin_cos();
+    let bend = q[3] * c * c + q[4] * s * s + q[5] * s * c;
+    let toward = if tension { bend } else { -bend };
+    Some((
+        angle,
+        if toward * (side as f64) < 0. {
+            -side
+        } else {
+            side
+        },
+    ))
+}
+
+/// Быстрый критерий для итераций. Возвращает любое нарушение, не обязательно определяющее.
 /// При сжатии используем модуль с отрицательным знаком исходной деформации.
 pub(super) fn boundary(q: State, tension: bool) -> Option<(f64, i8)> {
     let (sign, uniform, edge) = if tension {
@@ -86,4 +115,23 @@ pub(super) fn boundary(q: State, tension: bool) -> Option<(f64, i8)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_faces_beyond_limit() {
+        for sign in [-1., 1.] {
+            let (a, t) = governing([-2.225, 0., 0., sign * 0.175, 0., 0.], false).unwrap();
+            assert!(a.sin().abs() < 1e-8);
+            assert_eq!(t, -(sign as i8));
+            // First face is over the limit along X, second governs along Y.
+            let (a, t) = governing([-2., -3., 0., 2., -3., 0.], false).unwrap();
+            assert!(a.cos().abs() < 1e-8);
+            assert_eq!(t, 1);
+            let (_, side) = governing([0.13, 0., 0., sign * 0.02, 0., 0.], true).unwrap();
+            assert_eq!(side, sign as i8);
+        }
+    }
 }

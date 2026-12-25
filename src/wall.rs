@@ -107,27 +107,48 @@ impl Section {
             factor: std::f64::consts::PI.powi(2) / w.effective_m.powi(2),
         })
     }
-    fn update(&mut self, ds: f64, mut report: impl FnMut(WallEffect)) -> Result<(), String> {
+    fn validate_steel(&self, ds: f64) -> Result<(), String> {
         if !ds.is_finite() || ds < 0. || ds >= self.ds_ref {
             return Err("Проверьте момент инерции вертикальной арматуры и размеры стены".into());
         }
+        Ok(())
+    }
+
+    fn effect(&self, b: &Bend, ds: f64) -> Result<WallEffect, String> {
+        let id = self.combined[b.ci].id;
+        // I_sy / I_gross = ds / ds_ref. Remove the concrete contribution
+        // at the same Y rows as the steel term, per load combination.
+        let d = b.db * (1. - ds / self.ds_ref) + ds;
+        let cr = self.factor * d;
+        if !cr.is_finite() || cr <= b.n {
+            return Err(format!(
+                "Сочетание {} · Продольный изгиб: N = {:.2} кН/м, Ncr = {:.2} кН/м",
+                id, b.n, cr
+            ));
+        }
+        let eta = 1. / (1. - b.n / cr);
+        let my = b.m0 * eta;
+        if !my.is_finite() {
+            return Err("Некорректный момент стены".into());
+        }
+        Ok(WallEffect {
+            combination: id,
+            long_term: b.long,
+            reverse: b.reverse,
+            compression_kn_m: b.n,
+            m0_kn_m_per_m: b.m0,
+            d_kn_m2: d,
+            ncr_kn_m: cr,
+            eta,
+            my_kn_m_per_m: my,
+        })
+    }
+
+    fn update(&mut self, ds: f64, mut report: impl FnMut(WallEffect)) -> Result<(), String> {
+        self.validate_steel(ds)?;
         for b in &self.bends {
+            let effect = self.effect(b, ds)?;
             let c = &mut self.combined[b.ci];
-            // I_sy / I_gross = ds / ds_ref. Remove the concrete contribution
-            // at the same Y rows as the steel term, per load combination.
-            let d = b.db * (1. - ds / self.ds_ref) + ds;
-            let cr = self.factor * d;
-            if !cr.is_finite() || cr <= b.n {
-                return Err(format!(
-                    "Сочетание {} · Продольный изгиб: N = {:.2} кН/м, Ncr = {:.2} кН/м",
-                    c.id, b.n, cr
-                ));
-            }
-            let eta = 1. / (1. - b.n / cr);
-            let my = b.m0 * eta;
-            if !my.is_finite() {
-                return Err("Некорректный момент стены".into());
-            }
             let f = if b.reverse {
                 c.reverse.get_mut(&0).unwrap()[usize::from(b.long)]
                     .as_mut()
@@ -137,20 +158,72 @@ impl Section {
             } else {
                 &mut c.design[0]
             };
-            f.m[1] = my;
-            report(WallEffect {
-                combination: c.id,
-                long_term: b.long,
-                reverse: b.reverse,
-                compression_kn_m: b.n,
-                m0_kn_m_per_m: b.m0,
-                d_kn_m2: d,
-                ncr_kn_m: cr,
-                eta,
-                my_kn_m_per_m: my,
-            });
+            f.m[1] = effect.my_kn_m_per_m;
+            report(effect);
         }
         Ok(())
+    }
+}
+
+// Immutable first-order actions for all trials of one layered design.
+// Evaluate only the requested combination. Never amplify a previous trial.
+pub(crate) struct Prepared(Model);
+enum Model {
+    Linear(Box<(Group, Section)>),
+    SecondOrder(Vec<Combined>),
+}
+impl Prepared {
+    pub(crate) fn new(shell: &Shell, demands: &[Demand]) -> Result<Option<Self>, String> {
+        if shell.wall.is_none() || !shell.settings.wall_height {
+            return Ok(None);
+        }
+        let input = shell.input(demands)?;
+        let raw = combinations(&input)?;
+        if shell.second_order {
+            // The input already contains P-Δ. Minimum/Add still require
+            // eccentricity and, where applicable, the reverse moment.
+            for c in &raw {
+                if let Some(err) = c.wall_errors.get(&0) {
+                    return Err(format!("Сочетание {} · {err}", c.id));
+                }
+            }
+            return Ok(Some(Self(Model::SecondOrder(raw))));
+        }
+        let group = input.groups[0].clone();
+        let section = Section::new(&group, &raw)?;
+        Ok(Some(Self(Model::Linear(Box::new((group, section))))))
+    }
+
+    pub(crate) fn moments(&self, i: usize, a: Areas) -> Result<[Option<f64>; 4], String> {
+        match &self.0 {
+            Model::SecondOrder(raw) => {
+                let c = &raw[i];
+                let r = c.reverse.get(&0).copied().unwrap_or_default();
+                Ok([
+                    Some(c.design[0].m[1]),
+                    Some(c.design_long[0].m[1]),
+                    r[0].map(|f| f.m[1]),
+                    r[1].map(|f| f.m[1]),
+                ])
+            }
+            Model::Linear(_) => Ok(self.effects(i, a)?.map(|v| v.map(|w| w.my_kn_m_per_m))),
+        }
+    }
+
+    pub(crate) fn effects(&self, i: usize, a: Areas) -> Result<[Option<WallEffect>; 4], String> {
+        let Model::Linear(model) = &self.0 else {
+            return Ok([None; 4]);
+        };
+        let (group, section) = model.as_ref();
+        let ds = steel(group, a);
+        section.validate_steel(ds)?;
+        let mut out = [None; 4];
+        let bends = &section.bends;
+        let begin = bends.partition_point(|b| b.ci < i);
+        for b in bends[begin..].iter().take_while(|b| b.ci == i) {
+            out[usize::from(b.long) + 2 * usize::from(b.reverse)] = Some(section.effect(b, ds)?);
+        }
+        Ok(out)
     }
 }
 

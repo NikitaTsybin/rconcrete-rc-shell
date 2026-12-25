@@ -126,7 +126,7 @@ impl Section {
     }
 
     fn governing(&self, q: State) -> Option<Governing> {
-        if let Some((angle_rad, face)) = limit::boundary(q.map(|v| v / (1. + 1e-9)), false) {
+        if let Some((angle_rad, face)) = limit::governing(q.map(|v| v / (1. + 1e-9)), false) {
             return Some(Governing::Concrete { face, angle_rad });
         }
         let row = self

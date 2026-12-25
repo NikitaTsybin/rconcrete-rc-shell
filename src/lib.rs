@@ -165,6 +165,7 @@ pub struct Settings {
     pub asty: f64,
     pub diameter_mm: f64,
     pub minimum_percent: f64,
+    /// Upper bound per face and direction, in percent. Missing or null means 5%.
     pub maximum_percent: Option<f64>,
     pub acrcl: f64,
     pub acrcsh: f64,
@@ -187,7 +188,7 @@ impl Default for Settings {
             asty: 35.,
             diameter_mm: 12.,
             minimum_percent: 0.1,
-            maximum_percent: None,
+            maximum_percent: Some(Self::DEFAULT_MAXIMUM_PERCENT),
             acrcl: 0.3,
             acrcsh: 0.4,
             wall_height: false,
@@ -255,10 +256,10 @@ impl Settings {
         self.validate_maximum()
     }
     fn validate_maximum(self) -> Result<(), String> {
-        if self
+        let v = self
             .maximum_percent
-            .is_some_and(|v| !v.is_finite() || v < self.minimum_percent || v > 100.)
-        {
+            .unwrap_or(Self::DEFAULT_MAXIMUM_PERCENT);
+        if !v.is_finite() || v < self.minimum_percent || v > 100. {
             return Err(
                 "Максимальный процент армирования должен быть не ниже минимального и не выше 100 %"
                     .into(),
@@ -266,9 +267,16 @@ impl Settings {
         }
         Ok(())
     }
-    fn maximum_area(self, h: f64) -> f64 {
+    const DEFAULT_MAXIMUM_PERCENT: f64 = 5.;
+    fn area_limit(self, h: f64) -> f64 {
         self.maximum_percent
-            .map_or(200., |percent| ((percent * h * 10. + 1e-9).floor()) / 100.)
+            .unwrap_or(Self::DEFAULT_MAXIMUM_PERCENT)
+            * h
+            / 10.
+    }
+    // Discrete sizing must never round a non-integral cap upwards.
+    fn maximum_area(self, h: f64) -> f64 {
+        ((self.area_limit(h) * 100. + 1e-9).floor()) / 100.
     }
     fn section(self, h: f64, ab: f64, at: f64, service: bool) -> ndm::Section {
         let (_, rb, eb, rbser, rt) = CONCRETE[self.concrete];
@@ -510,37 +518,67 @@ pub struct Output {
     #[serde(default)]
     pub wall_displays: BTreeMap<usize, usize>,
 }
+/// Result channels. Numeric display IDs are only needed by the FEM adapter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputField {
+    BottomX,
+    TopX,
+    BottomY,
+    TopY,
+    ShortWidth,
+    LongWidth,
+    CrackRatio,
+}
+impl TryFrom<usize> for OutputField {
+    type Error = ();
+    fn try_from(field: usize) -> Result<Self, ()> {
+        match field {
+            26 => Ok(Self::BottomX),
+            27 => Ok(Self::TopX),
+            28 => Ok(Self::BottomY),
+            29 => Ok(Self::TopY),
+            30 => Ok(Self::ShortWidth),
+            31 => Ok(Self::LongWidth),
+            32 => Ok(Self::CrackRatio),
+            _ => Err(()),
+        }
+    }
+}
 impl Output {
     pub fn wall_value_for(&self, field: usize, surface: usize, view: AreaView) -> Option<f64> {
         Some(self.value_for(field, *self.wall_displays.get(&surface)?, view))
     }
 
     pub fn value_for(&self, field: usize, index: usize, view: AreaView) -> f64 {
-        if !(26..=29).contains(&field) || view == AreaView::Total {
-            return self.value(field, index);
-        }
-        let Some(cell) = self.cells.get(index).filter(|c| c.verified) else {
-            return f64::NAN;
-        };
-        let Some(strength) = cell.strength_areas else {
-            return f64::NAN;
-        };
-        match view {
-            AreaView::Total => cell.areas[field - 26],
-            AreaView::Strength => strength[field - 26],
-            AreaView::CrackIncrement if !cell.service_verified => f64::NAN,
-            AreaView::CrackIncrement => (cell.areas[field - 26] - strength[field - 26]).max(0.),
-        }
+        OutputField::try_from(field).map_or(f64::NAN, |f| self.field(f, index, view))
     }
     pub fn value(&self, field: usize, index: usize) -> f64 {
+        self.value_for(field, index, AreaView::Total)
+    }
+    pub fn field(&self, field: OutputField, index: usize, view: AreaView) -> f64 {
         let Some(cell) = self.cells.get(index) else {
             return f64::NAN;
         };
-        match field {
-            26..=29 if cell.verified && cell.service_verified => cell.areas[field - 26],
-            30 if cell.service_verified => cell.crack_short,
-            31 if cell.service_verified => cell.crack_long,
-            32 if cell.service_verified => cell.crack_ratio,
+        use OutputField::*;
+        let i = match field {
+            BottomX => 0,
+            TopX => 1,
+            BottomY => 2,
+            TopY => 3,
+            ShortWidth if cell.service_verified => return cell.crack_short,
+            LongWidth if cell.service_verified => return cell.crack_long,
+            CrackRatio if cell.service_verified => return cell.crack_ratio,
+            _ => return f64::NAN,
+        };
+        if !cell.verified {
+            return f64::NAN;
+        }
+        match (view, cell.strength_areas) {
+            (AreaView::Total, _) if cell.service_verified => cell.areas[i],
+            (AreaView::Strength, Some(strength)) => strength[i],
+            (AreaView::CrackIncrement, Some(strength)) if cell.service_verified => {
+                (cell.areas[i] - strength[i]).max(0.)
+            }
             _ => f64::NAN,
         }
     }
@@ -920,8 +958,7 @@ fn row_width(
     cover: f64,
     phi3: f64,
     precrack: ndm::State,
-    sigma_crc: f64,
-    sigma: f64,
+    [sigma_crc, sigma]: [f64; 2],
 ) -> f64 {
     if sigma <= 0. {
         return 0.;
@@ -992,17 +1029,6 @@ impl DesignJob {
         if self.stage == 3 {
             return Ok(false);
         }
-        // Direct NDM sizing already establishes ULS feasibility. Skip the entire
-        // bookkeeping pass: no cell copies, thread creation or repeated checks.
-        if self.stage == 1 {
-            self.progress.done[1].store(self.input.groups.len(), Ordering::Relaxed);
-            self.progress.elapsed_ms[1].store(0, Ordering::Relaxed);
-            self.stage = 2;
-            self.index = 0;
-            self.started = web_time::Instant::now();
-            self.progress.stage.store(2, Ordering::Relaxed);
-            return Ok(true);
-        }
         let stage = self.stage;
         #[cfg(not(target_arch = "wasm32"))]
         let workers = std::thread::available_parallelism()
@@ -1054,11 +1080,21 @@ impl DesignJob {
                     handles.push(scope.spawn(work));
                 }
             }
+            // Join every worker, even after an error, so scope cannot rethrow
+            // an unobserved panic. Do not publish a partial batch.
+            let mut failed = false;
             for handle in handles {
-                immediate.push(handle.join().expect("reinforcement worker panicked"));
+                match handle.join() {
+                    Ok(result) => immediate.push(result),
+                    Err(_) => failed = true,
+                }
             }
-            immediate
-        });
+            if failed {
+                Err("Аварийное завершение потока подбора арматуры".to_owned())
+            } else {
+                Ok(immediate)
+            }
+        })?;
         for (index, result, stats) in results {
             {
                 let mut total = self.progress.stage_stats[stage].lock().unwrap();
@@ -1078,7 +1114,14 @@ impl DesignJob {
             );
         }
         if self.index == self.input.groups.len() {
-            self.stage += 1;
+            self.stage = if stage == 0 {
+                // Preserve the wire format of three counters without a dummy step.
+                self.progress.done[1].store(self.input.groups.len(), Ordering::Relaxed);
+                self.progress.elapsed_ms[1].store(0, Ordering::Relaxed);
+                2
+            } else {
+                3
+            };
             self.index = 0;
             self.started = web_time::Instant::now();
             self.progress.stage.store(self.stage, Ordering::Relaxed);
@@ -1396,7 +1439,7 @@ mod tests {
         assert!(!output.cells[1].verified);
         assert_eq!(output.errors.len(), 1);
         assert_eq!(output.errors[0].0, 2);
-        assert!(output.errors[0].1.contains("при пределе 200 см²/м"));
+        assert!(output.errors[0].1.contains("при пределе 100 см²/м"));
         let result = run(
             limited,
             Arc::new(Progress::default()),
@@ -1460,7 +1503,14 @@ mod tests {
         let mut job = DesignJob::new(input(), progress.clone(), cancel.clone()).unwrap();
         assert!(job.step().unwrap());
         assert!((1..=3).contains(&progress.done[0].load(Ordering::Relaxed)));
-        assert_eq!(progress.done[1].load(Ordering::Relaxed), 0);
+        assert_eq!(
+            progress.done[1].load(Ordering::Relaxed),
+            if progress.done[0].load(Ordering::Relaxed) == 3 {
+                3
+            } else {
+                0
+            }
+        );
         while job.step().unwrap() {}
         let resumed = job.finish();
         assert_eq!(resumed.errors, batch.errors);

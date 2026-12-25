@@ -81,10 +81,10 @@ struct Strip {
 }
 impl Strip {
     fn new(g: &Group, rows: &RowLayout, limits: &RowLayout, angle: f64) -> Self {
-        let s = StripRows::new(rows, g.h, angle, g.settings.diameter_mm);
+        let s = StripRows::new(rows, g.h, angle);
         let mut map = vec![];
         let mut bars = vec![];
-        for j in 0..4 {
+        for (j, group) in rows.iter().enumerate() {
             let w = if j < 2 {
                 angle.cos().powi(2)
             } else {
@@ -93,8 +93,8 @@ impl Strip {
             if w < 1e-13 {
                 continue;
             }
-            let i = rows[j].len() - 1;
-            for (k, b) in rows[j].iter().enumerate() {
+            let i = group.len() - 1;
+            for (k, b) in group.iter().enumerate() {
                 let z = (b.cover_mm - g.h / 2.) * if j % 2 == 0 { 1. } else { -1. };
                 bars.push((w * b.area_cm2, z));
                 map.push((j, if i == k { w } else { 0. }));

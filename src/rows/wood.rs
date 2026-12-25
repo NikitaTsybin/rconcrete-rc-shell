@@ -128,12 +128,7 @@ struct Axes {
 impl Axes {
     fn new(g: &Group, rows: &RowLayout) -> Self {
         let strips = std::array::from_fn(|i| {
-            StripRows::new(
-                rows,
-                g.h,
-                i as f64 * std::f64::consts::FRAC_PI_2,
-                g.settings.diameter_mm,
-            )
+            StripRows::new(rows, g.h, i as f64 * std::f64::consts::FRAC_PI_2)
         });
         let sections = std::array::from_fn(|i| strips[i].section(g, false));
         Self {
@@ -209,12 +204,10 @@ impl Axes {
                 // The failed strip at the original trial has already been solved.
                 // Keep screening impossible probes, especially for 1/u >> 1.
                 let rejected = if x_ok { (1, 1. / k) } else { (0, k) };
-                let alt = admissible(rule, |axis, u| {
+                admissible(rule, |axis, u| {
                     (axis, u) != rejected && self.inside(s, axis, t * u) && direct(axis, u)
                 })
-                .filter(|&v| v.is_finite() && v > 0. && direct(0, v) && direct(1, 1. / v));
-
-                alt
+                .filter(|&v| v.is_finite() && v > 0. && direct(0, v) && direct(1, 1. / v))
             });
             if k.is_none() {
                 return result(sign, None);
@@ -269,10 +262,10 @@ struct State {
     duration: Duration,
 }
 fn states(cases: &[Combined]) -> Vec<State> {
-    return nonzero_strength(cases)
+    nonzero_strength(cases)
         .into_iter()
         .map(|(id, f, duration)| State { id, f, duration })
-        .collect();
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -286,15 +279,20 @@ fn wall_states(cases: &[Combined]) -> Vec<State> {
     cases
         .iter()
         .flat_map(|c| {
-            c.strength(0).map(move |(f, duration)| State {
-                id: c.id,
-                f,
-                duration,
-            })
+            // A zero tensor remains zero under wall amplification. Do not
+            // deduplicate nonzero states: cuts retain their indices across trials.
+            c.strength(0)
+                .filter(|(f, _)| f.n != [0.; 3] || f.m != [0.; 3])
+                .map(move |(f, duration)| State {
+                    id: c.id,
+                    f,
+                    duration,
+                })
         })
         .collect()
 }
 struct Checks<'a> {
+    early: bool,
     g: &'a Group,
     cases: &'a [Combined],
     data: &'a [State],
@@ -304,7 +302,7 @@ struct Checks<'a> {
 }
 fn passes_direction(g: &Group, rows: &RowLayout, data: &[State], dir: Direction) -> bool {
     let a = dir.angle_rad;
-    let strip = StripRows::new(rows, g.h, a, g.settings.diameter_mm);
+    let strip = StripRows::new(rows, g.h, a);
     data.iter().filter(|s| s.id == dir.combination).all(|s| {
         let mut sec = strip.section(g, false);
         s.duration.apply(&mut sec, g.settings.concrete_factors);
@@ -335,7 +333,7 @@ impl Checks<'_> {
         if !full || !confirm {
             return true;
         }
-        if let Some(dir) = peak::confirm_trial(self.g, self.cases, rows) {
+        if let Some(dir) = peak::confirm_trial(self.early, self.g, self.cases, rows) {
             self.active.push(Cut::Refined(dir));
             return false;
         }
@@ -355,6 +353,7 @@ impl Checks<'_> {
             return false;
         }
         let mut current = Checks {
+            early: self.early,
             g: self.g,
             cases: &cases,
             data: &data,
@@ -385,7 +384,7 @@ impl Checks<'_> {
                 Cut::Refined(dir) => passes_direction(self.g, rows, self.data, dir),
                 Cut::Local(i, j) => {
                     let a = (j as f64).to_radians();
-                    let strip = StripRows::new(rows, self.g.h, a, self.g.settings.diameter_mm);
+                    let strip = StripRows::new(rows, self.g.h, a);
                     let mut sec = strip.section(self.g, false);
                     self.data[i]
                         .duration
@@ -410,7 +409,8 @@ impl Checks<'_> {
             }
         }
         if !self.maxima.is_empty() {
-            if let Some((i, j)) = peak::check(self.g, rows, self.data, &mut self.maxima) {
+            if let Some((i, j)) = peak::check(self.g, rows, self.data, self.early, &mut self.maxima)
+            {
                 self.active.push(Cut::Local(i, j));
                 return false;
             }
@@ -558,6 +558,7 @@ impl Shell {
         }
         let solve = |rule: Option<WoodRule>, angles: bool, start: Units| {
             let mut checks = Checks {
+                early: self.early_angles(method),
                 g: &g,
                 cases: &c,
                 data: &data,
@@ -583,6 +584,7 @@ impl Shell {
                     checks.maxima.resize(adjusted.len(), None);
                 }
                 let mut current = Checks {
+                    early: self.early_angles(method),
                     g: &g,
                     cases: &cases,
                     data: &adjusted,
@@ -628,6 +630,7 @@ impl Shell {
     }
     pub(crate) fn joint_pass(
         &self,
+        method: DesignMethod,
         d: &[Demand],
         limits: &RowLayout,
         bg: [Option<Background>; 4],
@@ -674,6 +677,7 @@ impl Shell {
         let seed =
             std::array::from_fn(|j| units(previous[j].iter().map(|r| r.area_cm2).sum()).max(lower));
         let mut checks = Checks {
+            early: self.early_angles(method),
             g: &g,
             cases: &c,
             data: &data,
@@ -824,8 +828,8 @@ mod tests {
                     diameter_mm: Some(28.),
                 });
             }
-            let (g, _) = prepare(&s, &rows, &[d.clone()]).unwrap();
-            let strip = StripRows::new(&rows, g.h, 0., 32.);
+            let (g, _) = prepare(&s, &rows, &[d]).unwrap();
+            let strip = StripRows::new(&rows, g.h, 0.);
             let axis = Axis {
                 factors: g.settings.concrete_factors,
                 sec: strip.section(&g, false),

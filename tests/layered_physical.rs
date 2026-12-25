@@ -50,8 +50,8 @@ fn displaced_tensor_and_levels() {
     );
     assert!((avg.m[0] - g.m[0]).abs() > 0.01);
     let state = s.strength(g, false).unwrap();
-    for i in 0..6 {
-        check(q[i], state.q[i], 1e-7);
+    for (x, y) in q.into_iter().zip(state.q) {
+        check(x, y, 1e-7);
     }
 }
 #[test]
