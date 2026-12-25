@@ -128,12 +128,18 @@ impl Search<'_> {
             let cases = match self.corrected(d, a) {
                 Ok(v) => v,
                 Err(e) => {
-                    for j in 2..4 {
-                        next[j] = next[j].max(a[j] * 1.4);
-                        ids[j] = Some(i);
-                    }
-                    if next[2] > self.max[2] && next[3] > self.max[3] {
+                    // Устойчивость определяется фактическими площадями Y.
+                    // Проверяем доступный остаток каждой грани, даже если
+                    // предложенное увеличение на 40 % в него не помещается.
+                    if a[2] >= self.max[2] && a[3] >= self.max[3] {
                         return Err(e);
+                    }
+                    for j in 2..4 {
+                        let trial = (a[j] * 1.4).min(self.max[j]);
+                        if trial > next[j] {
+                            next[j] = trial;
+                            ids[j] = Some(i);
+                        }
                     }
                     continue;
                 }
