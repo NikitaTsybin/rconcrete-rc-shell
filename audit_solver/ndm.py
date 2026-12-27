@@ -267,8 +267,14 @@ class Case:
         ph=1+.2*np.clip(1+mn/(.6*s.M['pre'].rt/m.eb),0,1)
         wd=np.zeros_like(xa)
         for face in(s.bot,~s.bot):
-            Wf=W[I][:,face];d=Wf.sum(1)/(Wf/s.D[face]).sum(1)
-            At=(Wf*(xa[:,face]>0)).sum(1)
+            Wf=W[I][:,face]
+            tension=Wf*(xa[:,face]>0)
+            At=tension.sum(1)
+            # В архивной модели диаметр определялся по всей грани.
+            # С версии 0.6.2 площадь и периметр берём по тем же растянутым рядам.
+            bars=tension if EXPERIMENT else Wf
+            perimeter=(bars/s.D[face]).sum(1)
+            d=np.divide(bars.sum(1),perimeter,out=np.zeros_like(At),where=perimeter>0)
             for j in np.where(face)[0]:
                 ht=np.minimum(np.maximum(xt,2*s.cov[j]),h/2)
                 with np.errstate(all='ignore'):ls=.5*1000*ht/At*d

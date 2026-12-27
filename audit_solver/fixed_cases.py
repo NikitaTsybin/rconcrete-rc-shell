@@ -81,7 +81,30 @@ def check_strip(c, result, path):
     return max(abs(rust["s"] - short), abs(rust["l"] - long))
 
 
+def check_tension_diameter():
+    # Сечение 50500055. В одной полосе внутренний ряд Y сжат при S,
+    # но растянут при SL. Меняем только его диаметр, сохраняя площадь.
+    c = case("tension_diameter", dict(n=[-6828.427, -4716.617, 655.768],
+                                   m=[-414.629, -134.233, -259.975]),
+             long=dict(n=[-3204.073, -2113.965, 514.121], m=[-392.607, -124.450, -184.990]))
+    c.update(concrete=7, rows=[[[60., 20.944, 20]], [[41., 38.013, 22]],
+                               [[71., 11.310, 12]], [[73., 10.263, 14], [133., 20.106, 16]]])
+    angle = np.deg2rad([41.5])
+
+    def widths(diameter):
+        c["rows"][3][1][2] = diameter
+        model = ndm.Case(c, "ray")
+        full, sustained = [model.cracks(c[key], angle, detail=True) for key in ("s", "sl")]
+        assert full["sg"][0, -1] < 0 < sustained["sg"][0, -1]
+        return full["w"].max(), sustained["w"].max()
+
+    a, b = widths(6), widths(16)
+    close(a[0], b[0], 1e-12, c["id"])
+    assert b[1] > a[1], (a, b)
+
+
 def main():
+    check_tension_diameter()
     cases = list(examples())
     peaks = [json.loads(Path(__file__).with_name(f"peak_{idx}.json").read_text())
              for idx in (1100191, 1200808)]

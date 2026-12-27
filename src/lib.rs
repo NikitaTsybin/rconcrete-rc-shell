@@ -461,7 +461,9 @@ pub struct Input {
     pub method: Method,
     pub groups: Vec<Group>,
     pub cases: BTreeMap<u64, Vec<Forces>>,
+    /// В пределах пакета каждое сочетание должно иметь уникальный номер.
     pub combinations: Vec<Combination>,
+    /// В пакетном расчёте группы покрывают каждый индекс 0..display_count ровно один раз.
     pub display_count: usize,
     #[serde(default)]
     pub nonlinear_offset: Option<Vec<Forces>>,
@@ -708,6 +710,9 @@ fn combinations(input: &Input) -> Result<Vec<Combined>, String> {
                 return Err(format!("Повторный индекс сечения {i}"));
             }
         }
+    }
+    if let Some(i) = assigned.iter().position(|&used| !used) {
+        return Err(format!("Индекс сечения {i} не назначен ни одной группе"));
     }
     let mut out = vec![];
     for combination in &input.combinations {
@@ -988,6 +993,7 @@ impl DesignJob {
         progress: Arc<Progress>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
+        input.validate_combination_ids()?;
         let combined = combinations(&input)?;
         let cells = vec![
             Cell {
@@ -1059,7 +1065,7 @@ impl DesignJob {
                         }
                     } else if previous.diagnostic.is_empty() {
                         match input
-                            .section(index)
+                            .section_with_validated_ids(index)
                             .and_then(|(shell, d)| shell.stage_cell(&d, previous.clone(), stage))
                         {
                             Ok(cell) => cell,

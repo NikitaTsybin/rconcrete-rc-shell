@@ -228,9 +228,28 @@ impl Shell {
 }
 
 impl Input {
+    pub(super) fn validate_combination_ids(&self) -> Result<(), String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for c in &self.combinations {
+            if !ids.insert(c.id) {
+                return Err(format!("Повторный номер сочетания {}", c.id));
+            }
+        }
+        Ok(())
+    }
+
     /// Extract one physical section before wall amplification.
     /// The index addresses groups, not individual rendering triangles.
     pub fn section(&self, index: usize) -> Result<(Shell, Vec<Demand>), String> {
+        self.validate_combination_ids()?;
+        self.section_with_validated_ids(index)
+    }
+
+    // В DesignJob номера проверены один раз до запуска расчёта всех групп.
+    pub(super) fn section_with_validated_ids(
+        &self,
+        index: usize,
+    ) -> Result<(Shell, Vec<Demand>), String> {
         let g = self.groups.get(index).ok_or("Нет такой группы КЭ")?;
         g.validate_aliases(self)?;
         let i = *g.displays.first().ok_or("Нет индекса КЭ")?;
