@@ -130,7 +130,7 @@ impl Search<'_> {
             }
             if working {
                 if let Some(r) = self.working_report(base, &rows) {
-                    if r.utilization <= 1. + 1e-8 {
+                    if r.criterion() <= 1. + 1e-8 {
                         current = candidate;
                         verified.cracks = Ok(r);
                         continue;
@@ -304,11 +304,12 @@ pub(super) fn update_max(best: &mut CrackReport, r: CrackReport) {
     best.crack_long = best.crack_long.max(r.crack_long);
     best.crack_short = best.crack_short.max(r.crack_short);
     best.crack_ratio = best.crack_ratio.max(r.crack_ratio);
-    if r.utilization > best.utilization {
-        best.utilization = r.utilization;
+    if r.criterion() > best.criterion() {
         best.critical = r.critical;
         best.governing_crack = r.governing_crack;
     }
+    best.utilization = best.utilization.max(r.utilization);
+    best.steel_utilization = best.steel_utilization.max(r.steel_utilization);
 }
 impl Shell {
     /// Research sizing including angular verification and bounded crack top-up.
@@ -423,7 +424,7 @@ impl Shell {
                     && v.verification
                         .cracks
                         .as_ref()
-                        .is_ok_and(|c| c.utilization <= 1. + 1e-9)
+                        .is_ok_and(|c| c.criterion() <= 1. + 1e-9)
                 {
                     return Ok(v);
                 }
@@ -446,7 +447,7 @@ impl Shell {
                 if !v.within_area_limits || v.strength_failure.is_some() {
                     return Err("Нарушены ограничения по площади или прочности".into());
                 }
-                let ratio = v.cracks.as_ref().map_err(Clone::clone)?.utilization;
+                let ratio = v.cracks.as_ref().map_err(Clone::clone)?.criterion();
                 if ratio <= 1. + 1e-9 {
                     design.verification = v;
                     return Ok(design);
@@ -608,10 +609,10 @@ impl Search<'_> {
                 let layout = self.layout(q);
                 angular::scan_case(self.group, &self.raw[ci], &layout, self.law)
                     .ok()
-                    .map(|r| r.utilization)
+                    .map(|r| r.criterion())
             };
             let at_trial = value(tentative)?;
-            if fixed_improves(report.utilization, at_trial) {
+            if fixed_improves(report.criterion(), at_trial) {
                 if allow_tracking && joint && at_trial > 1.10 {
                     track = true;
                 }
@@ -625,14 +626,14 @@ impl Search<'_> {
                     if let Some(u) =
                         angular::around(self.group, &self.raw[ci], &rows, self.law, dir.angle_rad)
                     {
-                        if u > 1.005 && u < report.utilization {
+                        if u > 1.005 && u < report.criterion() {
                             return Some(u);
                         }
                     }
                 }
                 value(q)
             };
-            let start = report.utilization;
+            let start = report.criterion();
             let mut candidates = Vec::new();
             for j in 0..4 {
                 let cap = self.capacity(j).saturating_sub(current[j]);
@@ -826,8 +827,8 @@ impl Search<'_> {
                         self.law,
                     )
                     .ok()?;
-                    if r.utilization > 1. && r.utilization > extra.map_or(0., |(_, u)| u) {
-                        extra = Some((i, r.utilization));
+                    if r.criterion() > 1. && r.criterion() > extra.map_or(0., |(_, u)| u) {
+                        extra = Some((i, r.criterion()));
                     }
                 }
             }
@@ -853,7 +854,7 @@ impl Search<'_> {
         }
         for (i, c) in self.raw.iter().enumerate() {
             let r = angular::scan_case(self.group, c, &seed, self.law).ok()?;
-            if r.utilization < 1. {
+            if r.criterion() < 1. {
                 continue;
             }
             let Some(k) = r.critical else {
@@ -863,11 +864,11 @@ impl Search<'_> {
                 .iter_mut()
                 .find(|(_, a, _)| (k.angle_rad - *a).sin().abs() < 0.20)
             {
-                if r.utilization > prev.2 {
-                    *prev = (i, k.angle_rad, r.utilization);
+                if r.criterion() > prev.2 {
+                    *prev = (i, k.angle_rad, r.criterion());
                 }
             } else {
-                anchors.push((i, k.angle_rad, r.utilization));
+                anchors.push((i, k.angle_rad, r.criterion()));
             }
         }
         // The second peak can emerge well away from every initial maximum.
@@ -880,10 +881,10 @@ impl Search<'_> {
             .collect();
         if !angles.is_empty() {
             let other = service(self.group, self.raw, rows, &angles, false, self.law).ok()?;
-            if other.utilization > 0.85 {
+            if other.criterion() > 0.85 {
                 if let Some(k) = other.critical {
                     let ci = self.raw.iter().position(|c| c.id == k.combination)?;
-                    anchors.push((ci, k.angle_rad, other.utilization));
+                    anchors.push((ci, k.angle_rad, other.criterion()));
                 }
             }
         }
@@ -892,7 +893,7 @@ impl Search<'_> {
             let r = angular::local_report(self.group, &self.raw[i], rows, self.law, a)?;
             update_max(&mut worst, r);
         }
-        if worst.utilization > 1. + 1e-8 {
+        if worst.criterion() > 1. + 1e-8 {
             worst.critical
         } else {
             None

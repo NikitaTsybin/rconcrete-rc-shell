@@ -37,6 +37,74 @@ pub enum Review {
 }
 
 impl Shell {
+    // При -Rb ≤ σ₂ ≤ σ₁ ≤ 0 имеем |τxy| ≤ Rb/2. Для заданного интеграла
+    // τxy экстремальный первый момент даёт эпюра ±Rb/2 с одной сменой знака.
+    // Это только необходимое условие. Оба усилия берём из одного состояния.
+    pub(crate) fn concrete_shear_failure(&self, d: &[Demand]) -> Option<ConcreteShearFailure> {
+        let h = self.thickness_mm;
+        for c in d {
+            for (sustained, f) in [(false, c.design), (true, c.design_long)] {
+                let rb = CONCRETE[self.settings.concrete].1
+                    * self.settings.concrete_factors.multipliers(sustained)[0];
+                let n_limit = rb * h / 2.;
+                let m_limit = n_limit * h / 4000.;
+                let (nxy, mxy) = (f.n[2], f.m[2]);
+                if (nxy / n_limit).powi(2) + mxy.abs() / m_limit > 1. + 1e-9 {
+                    return Some(ConcreteShearFailure {
+                        id: c.id,
+                        sustained,
+                        nxy,
+                        mxy,
+                        n_limit,
+                        m_limit,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn require_concrete_shear(&self, d: &[Demand]) -> Result<(), String> {
+        if let Some(v) = self.concrete_shear_failure(d) {
+            return Err(format!("Сочетание {} ({}). Превышен совместный предел бетона по Nxy и Mxy. Nxy={} кН/м, Mxy={} кН·м/м, раздельные пределы {} и {}.",v.id,if v.sustained{"DL"}else{"D"},v.nxy,v.mxy,v.n_limit,v.m_limit));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_warnings(&self, d: &[Demand], areas: [f64; 4]) -> Vec<Review> {
+        let mut result = self.layout_warnings(areas);
+        for c in d {
+            for (j, f) in [c.design, c.design_long].into_iter().enumerate() {
+                let sustained = j == 1;
+                let id = c.id;
+                let rb = CONCRETE[self.settings.concrete].1
+                    * self.settings.concrete_factors.multipliers(sustained)[0];
+                let limit = 0.3 * rb * self.thickness_mm;
+                if f.n[2].abs() > limit + 1e-9 {
+                    result.push(Review::Shear {
+                        id,
+                        sustained,
+                        demand: f.n[2].abs(),
+                        limit,
+                    })
+                }
+                // Меньшая и большая стороны выделенного прямоугольника.
+                let limit =
+                    0.1 * rb * self.thickness_mm.min(1000.).powi(2) * self.thickness_mm.max(1000.)
+                        / 1e6;
+                if f.m[2].abs() > limit + 1e-9 {
+                    result.push(Review::Torsion {
+                        id,
+                        sustained,
+                        demand: f.m[2].abs(),
+                        limit,
+                    })
+                }
+            }
+        }
+        result
+    }
+
     pub(crate) fn layout_warnings(&self, areas: [f64; 4]) -> Vec<Review> {
         let mut warnings = Vec::new();
         if self.wall.is_some() && self.settings.concrete_factors.gamma_b3 == 1. {
@@ -61,29 +129,6 @@ impl Shell {
         for c in d {
             for (j, f) in [c.design, c.design_long].into_iter().enumerate() {
                 compressed |= f.n[1] < 0.;
-                let sustained = j == 1;
-                let id = c.id;
-                let rb = CONCRETE[g.settings.concrete].1
-                    * g.settings.concrete_factors.multipliers(sustained)[0];
-                let limit = 0.3 * rb * g.h;
-                if f.n[2].abs() > limit + 1e-9 {
-                    result.push(Review::Shear {
-                        id,
-                        sustained,
-                        demand: f.n[2].abs(),
-                        limit,
-                    })
-                }
-                // Меньшая и большая стороны выделенного прямоугольника.
-                let limit = 0.1 * rb * g.h.min(1000.).powi(2) * g.h.max(1000.) / 1e6;
-                if f.m[2].abs() > limit + 1e-9 {
-                    result.push(Review::Torsion {
-                        id,
-                        sustained,
-                        demand: f.m[2].abs(),
-                        limit,
-                    })
-                }
                 if f.n == [0.; 3] && f.m[2] == 0. {
                     for i in 0..2 {
                         if f.m[i] != 0. && f.m[1 - i] == 0. {
@@ -148,7 +193,7 @@ impl Shell {
                 }
             }
         }
-        result.extend(self.layout_warnings(totals(rows)));
+        result.extend(self.load_warnings(d, totals(rows)));
         Ok(result)
     }
 }

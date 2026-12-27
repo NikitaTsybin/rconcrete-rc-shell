@@ -64,9 +64,23 @@ pub(super) struct Refinement {
 impl Refinement {
     // Порог относится только к экономии площади (см²/м).
     // Допуски проверок прочности и трещин остаются прежними.
-    fn needed(&self, accepted: Areas, failed: bool) -> bool {
+    pub(super) fn needed(&self, accepted: Areas, failed: bool) -> bool {
         const GAP: f64 = 0.05;
         failed || sum(accepted) - self.last_trial_sum > GAP
+    }
+}
+
+// Решение проекции на границе может отличаться от неё на несколько ulp.
+// Не превращаем эту погрешность в добавку площади на минимуме и стыке рядов.
+fn interior_step(p: f64, lo: f64, hi: f64) -> f64 {
+    if p - lo <= Cuts::TOL || hi - p <= Cuts::TOL {
+        if p - lo <= hi - p {
+            lo
+        } else {
+            hi
+        }
+    } else {
+        (p + 1e-4).min(hi)
     }
 }
 
@@ -190,7 +204,7 @@ impl Search<'_> {
         ids: &[usize],
         cuts: &mut Cuts,
     ) -> Option<()> {
-        let cases = self.candidates(s, a, ids);
+        let cases = self.candidates(s, a, ids, 0.65);
         if cases.is_empty() {
             return None;
         }
@@ -202,7 +216,7 @@ impl Search<'_> {
         Some(())
     }
 
-    fn candidates(&self, s: &Section, a: Areas, active: &[usize]) -> Vec<Case> {
+    fn candidates(&self, s: &Section, a: Areas, active: &[usize], fraction: f64) -> Vec<Case> {
         let mut top = [(0., None); 6];
         for &i in active {
             let Ok(loads) = self.corrected(i, a) else {
@@ -234,7 +248,7 @@ impl Search<'_> {
         let max = top.iter().map(|t| t.0).fold(0., f64::max);
         for (r, c) in top {
             if let Some(c) = c.filter(|c| {
-                r >= 0.65 * max && !result.iter().any(|x: &Case| x.i == c.i && x.k == c.k)
+                r >= fraction * max && !result.iter().any(|x: &Case| x.i == c.i && x.k == c.k)
             }) {
                 result.push(c);
             }
@@ -280,7 +294,18 @@ impl Search<'_> {
     // Повторная попытка из допустимой точки. Касательные из неудачных
     // проб сохраняем в координатах приращений относительно лучшей точки.
     // Это локальная аппроксимация. Допустимость решает только НДМ.
-    fn redistribute(&self, base: Areas, mut cases: Vec<Case>, incumbent: Areas) -> Areas {
+    fn redistribute(
+        &self,
+        base: Areas,
+        mut cases: Vec<Case>,
+        incumbent: Areas,
+        retry: bool,
+    ) -> Vec<Areas> {
+        let mut feasible = Vec::new();
+        // Линеаризацию сохраняем и в недопустимой точке. Для следующего
+        // решения НДМ в резервном поиске начинаем с раскладки best.
+        let mut accepted_cases = retry.then(|| cases.clone());
+        let mut outside = false;
         let scale = sum(base) * 0.12;
         let mut radius = scale;
         let mut a = base;
@@ -297,7 +322,7 @@ impl Search<'_> {
                 let start = planes.0.len();
                 for &c in &cases {
                     let Some(dq) = self.sensitivity(&s, c, a, at) else {
-                        return best;
+                        return feasible;
                     };
                     constraints(&s, c, dq, &mut planes);
                 }
@@ -328,16 +353,37 @@ impl Search<'_> {
             let Some(p) = model.active_step(scale, low, high) else {
                 break;
             };
+            // Уводим внутреннюю пробу чуть вглубь области по площади
+            // (см²/м). На границе ряда и на минимуме сохраняем точное значение.
+            // При единственном активном состоянии второго прохода может
+            // не быть. Ту же поправку применяем уже на первом проходе.
+            // Прохождение решает только проверка при исходных усилиях.
+            let p = if retry || cases.len() == 1 {
+                from_fn(|j| interior_step(p[j], lo[j], hi[j]))
+            } else {
+                p
+            };
             let b = self.move_areas(best, p);
+            let p = if retry || cases.len() == 1 {
+                from_fn(|j| b[j] - best[j])
+            } else {
+                p
+            };
             // Не тратим ещё одно решение НДМ на практически тот же шаг.
             if sum(b) >= sum(best) - 1e-4 || (0..4).all(|j| (b[j] - a[j]).abs() < 1e-7) {
                 break;
             }
-            if sum(b) >= sum(incumbent) && (0..4).all(|j| (b[j] - a[j]).abs() < 0.015) {
+            // Малое перемещение от недопустимой точки может дать первую
+            // допустимую опору для продолжения спуска. Пока такого шага
+            // нет, сравниваем с best, не прерывая уточнение у границы.
+            if !outside && sum(b) >= sum(incumbent) && (0..4).all(|j| (b[j] - a[j]).abs() < 0.015) {
                 break;
             }
-            let mut next = cases.clone();
-            let Some(ok) = self.trial_cases(b, &mut next) else {
+            let mut next = accepted_cases.as_ref().unwrap_or(&cases).clone();
+            // В первом проходе повтор нужен, когда уточняем границу
+            // единственного состояния из недопустимой точки.
+            let recover = retry || (outside && cases.len() == 1);
+            let Some(ok) = self.trial_cases(b, &mut next, recover) else {
                 radius *= 0.5;
                 if radius < 1e-4 {
                     break;
@@ -348,6 +394,7 @@ impl Search<'_> {
             refresh = true;
             a = b;
             cases = next;
+            outside = !ok;
             if ok {
                 // На стыке рядов меняется производная по площади.
                 let edge = self.bounds(b).2;
@@ -360,19 +407,23 @@ impl Search<'_> {
                     }
                 }
                 best = b;
+                if let Some(saved) = &mut accepted_cases {
+                    saved.clone_from(&cases);
+                }
+                feasible.push(b);
                 radius = (radius * 1.5).min(scale);
             }
         }
-        best
+        feasible
     }
 
-    fn trial_cases(&self, a: Areas, cases: &mut [Case]) -> Option<bool> {
+    fn trial_cases(&self, a: Areas, cases: &mut [Case], recover: bool) -> Option<bool> {
         let sec = self.section(a).ok()?;
         let mut ok = true;
         for c in cases {
             let loads = self.corrected(c.i, a).ok()?;
             let goal = sec.target(loads[c.k].0).ok()?;
-            let sol = sec.newton(goal, sec.material(stage(c.k)), c.q)?;
+            let sol = sec.joint_equilibrium(goal, sec.material(stage(c.k)), c.q, recover)?;
             c.q = sol.q;
             ok &= sol.passed();
         }
@@ -384,6 +435,7 @@ impl Search<'_> {
         base: Areas,
         active: &[usize],
         all: &[usize],
+        retry: bool,
     ) -> (Areas, Option<Refinement>) {
         if sum(base) - sum(self.min) < 0.015 || active.is_empty() {
             return (base, None);
@@ -391,7 +443,9 @@ impl Search<'_> {
         let Ok(start) = self.section(base) else {
             return (base, None);
         };
-        let mut cases = self.candidates(&start, base, active);
+        // Оставляем лидера каждой группы. При перераспределении он
+        // может стать определяющим, даже если исходный максимум был выше.
+        let mut cases = self.candidates(&start, base, active, if retry { 0. } else { 0.65 });
         if cases.is_empty() {
             return (base, None);
         }
@@ -444,7 +498,7 @@ impl Search<'_> {
                 }
                 if !end {
                     let mut next = cases.clone();
-                    if let Some(ok) = self.trial_cases(b, &mut next) {
+                    if let Some(ok) = self.trial_cases(b, &mut next, false) {
                         if ok && sum(b) < sum(best) {
                             best = b;
                         }
@@ -465,7 +519,7 @@ impl Search<'_> {
                     break;
                 }
                 // Проверяем все РСУ без стартовых значений оптимизатора.
-                let Err(i) = self.check_strength(best, all, false) else {
+                let Err(i) = self.check_strength(best, all) else {
                     accepted = best;
                     break;
                 };
@@ -528,19 +582,90 @@ impl Search<'_> {
         all: &[usize],
         search: Refinement,
         failed: bool,
+        retry: bool,
     ) -> Option<Areas> {
         if !search.needed(accepted, failed) {
             return None;
         }
-        let alternative = self.redistribute(base, search.cases, accepted);
-        (sum(alternative) < sum(accepted) - 1e-4
-            && self.check_strength(alternative, all, false).is_ok())
-        .then_some(alternative)
+        // Сумма уменьшается вдоль истории. Проверяем наиболее экономичный
+        // вариант, затем ищем возврат по нарушенному РСУ. Каждую выдаваемую
+        // раскладку обязательно проверяем по всей огибающей.
+        let history = self.redistribute(base, search.cases, accepted, retry);
+        let first = history.partition_point(|a| sum(*a) >= sum(accepted) - 1e-4);
+        let history = &history[first..];
+        let mut end = history.len().checked_sub(1)?;
+        for attempt in 1..=3 {
+            let a = history[end];
+            match self.check_strength(a, all) {
+                Ok(()) => return Some(a),
+                Err(_) if attempt == 3 => break,
+                Err(i) => {
+                    end = earlier_trial(end, |j| self.check_strength(history[j], &[i]).is_ok())?;
+                }
+            }
+        }
+        None
     }
 }
+// end уже отвергнут. Идём назад с удвоением расстояния, затем делим
+// найденный интервал пополам. По отдельному РСУ допустимость может быть
+// немонотонной, поэтому это эвристика поиска, а не доказательство минимума.
+// Возвращаем только фактически проверенный индекс.
+fn earlier_trial(end: usize, mut passes: impl FnMut(usize) -> bool) -> Option<usize> {
+    let mut bad = end;
+    let mut distance = 1;
+    while bad > 0 {
+        let mut good = end.saturating_sub(distance);
+        if passes(good) {
+            while bad - good > 1 {
+                let mid = good + (bad - good) / 2;
+                if passes(mid) {
+                    good = mid;
+                } else {
+                    bad = mid;
+                }
+            }
+            return Some(good);
+        }
+        bad = good;
+        distance = distance.saturating_mul(2);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn return_finds_boundary_without_repeating_probes() {
+        for end in 0..=48 {
+            for n in 0..=end {
+                let mut seen = [false; 48];
+                let found = earlier_trial(end, |j| {
+                    assert!(j < end && !seen[j]);
+                    seen[j] = true;
+                    j < n
+                });
+                assert_eq!(found, n.checked_sub(1));
+                assert!(seen.iter().filter(|v| **v).count() <= 11);
+            }
+        }
+        let found = earlier_trial(17, |j| matches!(j, 1 | 3 | 9 | 11));
+        assert!(matches!(found, Some(1 | 3 | 9 | 11)));
+    }
+
+    #[test]
+    fn projection_keeps_minimum_and_layer_boundary() {
+        let cap = std::f64::consts::PI * 6.4;
+        for lo in [0., cap - 20.174397213] {
+            for shift in [0., f64::EPSILON, 1e-12] {
+                assert_eq!(interior_step(lo + shift, lo, 2.), lo);
+                assert_eq!(interior_step(2. - shift, lo, 2.), 2.);
+            }
+            assert_eq!(interior_step(0.5, lo, 2.), 0.5001);
+        }
+    }
+
     #[test]
     fn refinement_uses_unconfirmed_reduction_and_keeps_failure_fallback() {
         let search = Refinement {
@@ -552,6 +677,39 @@ mod tests {
         assert!(!search.needed([10.01; 4], false));
         assert!(search.needed([10.02; 4], false));
         assert!(search.needed([10.; 4], true));
+    }
+
+    #[test]
+    fn restart_requires_competing_cases_and_unresolved_reduction() {
+        let limits = from_fn(|_| vec![row(100., 40.)]);
+        let job = Search {
+            shell: Shell::plate(300., Settings::default()),
+            wall: None,
+            demands: &[],
+            limits: &limits,
+            min: [3.; 4],
+            max: [100.; 4],
+            bg: [None; 4],
+        };
+        let mut first = Design {
+            warnings: vec![],
+            strength: job.layout(job.min),
+            rows: job.layout(job.min),
+            long_mm: 0.,
+            short_mm: 0.,
+            critical: None,
+            iterations: 1,
+        };
+        assert!(!job.needs_restart(2, Some(&first), true));
+        first.rows = job.layout([4., 3., 3., 3.]);
+        // Один лишь добор ПС2 не служит признаком плохой оптимизации ПС1.
+        assert!(!job.needs_restart(2, Some(&first), false));
+        first.strength = first.rows.clone();
+        assert!(!job.needs_restart(1, Some(&first), true));
+        assert!(!job.needs_restart(2, Some(&first), false));
+        assert!(job.needs_restart(2, Some(&first), true));
+        // Отказ основной ветви не должен лишать нас доступного резерва.
+        assert!(job.needs_restart(2, None, false));
     }
 
     fn row(area_cm2: f64, cover_mm: f64) -> BarRow {
@@ -631,7 +789,7 @@ mod tests {
                 }
             }
         }
-        assert!(job.check_strength([0.; 4], &[], false).is_ok());
+        assert!(job.check_strength([0.; 4], &[]).is_ok());
     }
     #[test]
     fn moment_and_deformation_gradients_of_wall() {

@@ -79,3 +79,26 @@ fn tangent_matches_uniform_state() {
         }
     }
 }
+
+#[test]
+fn same_response_reused_across_service_pairs_only_for_identical_loads() {
+    let section = sec();
+    let mut sweep = service::ServiceSweep::new(&section);
+    let load = |mx| Load {
+        n: [80., -100., 155.],
+        m: [mx, 13., -23.],
+    };
+    for (f, l) in [(80., 50.), (80., 80.), (50., 50.), (80.0000000001, 50.)] {
+        let expected = section.service(load(f), load(l)).unwrap();
+        let actual = sweep.service(load(f), load(l)).unwrap();
+        assert_eq!(expected.full.q, actual.full.q);
+        assert_eq!(expected.sustained.q, actual.sustained.q);
+        assert_eq!(expected.long_mm, actual.long_mm);
+        assert_eq!(expected.short_mm, actual.short_mm);
+        assert_eq!(expected.overstress, actual.overstress);
+        for (x, y) in expected.rows.iter().zip(&actual.rows) {
+            assert_eq!(x.full.width, y.full.width);
+            assert_eq!(x.sustained.width, y.sustained.width);
+        }
+    }
+}

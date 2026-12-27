@@ -81,7 +81,7 @@ impl Search<'_> {
         })
     }
 
-    fn evaluate(&self, s: &Section, i: usize) -> Option<Service> {
+    fn evaluate(&self, s: &mut service::ServiceSweep<'_>, i: usize) -> Option<Service> {
         let d = self.demands[i];
         let v = s.service(d.normative, d.normative_long).ok()?;
         (!v.overstress && v.utilization.is_finite()).then_some(v)
@@ -99,6 +99,7 @@ impl Search<'_> {
     ) -> Option<Design> {
         let (mut long, mut short, mut ratio, mut critical) = (0_f64, 0_f64, 0_f64, None);
         let mut passed = s.within_area_limits;
+        let mut sweep = service::ServiceSweep::new(s);
         for (i, d) in self.demands.iter().enumerate() {
             if zero(d.normative) && zero(d.normative_long) {
                 continue;
@@ -107,7 +108,7 @@ impl Search<'_> {
             let v = if let Some((_, v)) = active.iter().find(|(k, _)| *k == i) {
                 v
             } else {
-                extra = self.evaluate(s, i)?;
+                extra = self.evaluate(&mut sweep, i)?;
                 &extra
             };
             passed &= v.passed();
@@ -121,7 +122,7 @@ impl Search<'_> {
         if !passed {
             return None;
         }
-        let ok = self.check_strength(a, uls, false).is_ok();
+        let ok = self.check_strength(a, uls).is_ok();
         ok.then(|| Design {
             warnings: self.shell.layout_warnings(a),
             strength: self.layout(base),
@@ -151,11 +152,12 @@ impl Search<'_> {
             let Some(s) = self.section(a).ok() else { break };
             let mut active = Vec::new();
             let mut passed = true;
+            let mut sweep = service::ServiceSweep::new(&s);
             for (i, d) in self.demands.iter().enumerate() {
                 if zero(d.normative) && zero(d.normative_long) {
                     continue;
                 }
-                let Some(v) = self.evaluate(&s, i) else {
+                let Some(v) = self.evaluate(&mut sweep, i) else {
                     return saved;
                 };
                 if !v.passed() {
@@ -169,7 +171,7 @@ impl Search<'_> {
                 }
             }
             if passed {
-                if let Err(i) = self.check_strength(a, uls, false) {
+                if let Err(i) = self.check_strength(a, uls) {
                     if !strength.contains(&i) {
                         strength.push(i);
                     }
@@ -257,9 +259,10 @@ impl Search<'_> {
             let Ok(sec) = self.section(b) else {
                 break;
             };
+            let mut sweep = service::ServiceSweep::new(&sec);
             let Some(next) = active
                 .iter()
-                .map(|(i, _)| Some((*i, self.evaluate(&sec, *i)?)))
+                .map(|(i, _)| Some((*i, self.evaluate(&mut sweep, *i)?)))
                 .collect::<Option<Active>>()
             else {
                 radius *= 0.5;

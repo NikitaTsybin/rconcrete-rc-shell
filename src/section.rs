@@ -15,7 +15,7 @@ pub struct Demand {
 pub struct Shell {
     pub thickness_mm: f64,
     pub settings: Settings,
-    /// Set settings.wall_height to enable the wall length correction.
+    /// При заданной стене обязателен wall_height. Для подготовленных усилий задайте second_order.
     pub wall: Option<Wall>,
     /// True if geometric second-order effects are included in the supplied forces.
     pub second_order: bool,
@@ -36,9 +36,26 @@ pub struct CrackReport {
     pub crack_ratio: f64,
     /// Maximum of short and long widths divided by the respective limits.
     pub utilization: f64,
-    /// Combination and angle governing width utilization. None for zero widths.
+    /// Максимум |Es εs| / Rs,ser до ограничения напряжений по диаграмме.
+    pub steel_utilization: f64,
+    /// Определяющее сочетание и угол по ширине или перегрузке стали.
     pub critical: Option<Direction>,
+    // Дополнительное условие общей проверки. Хранится в закрытой части
+    // успешного отчёта, чтобы не менять публичные поля Verification 0.6.2.
+    pub(crate) shear_failure: Option<ConcreteShearFailure>,
     pub(crate) governing_crack: u64,
+}
+
+/// Нарушение необходимого условия равновесия ортогонально армированной оболочки.
+/// Nxy в кН/м, Mxy в кН·м/м. Пределы даны при нулевой второй компоненте.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConcreteShearFailure {
+    pub id: u64,
+    pub sustained: bool,
+    pub nxy: f64,
+    pub mxy: f64,
+    pub n_limit: f64,
+    pub m_limit: f64,
 }
 
 #[derive(Debug)]
@@ -55,18 +72,59 @@ pub struct Verification {
     pub wall_effects: Vec<WallEffect>,
 }
 
+impl CrackReport {
+    pub fn overstress(&self) -> bool {
+        self.steel_utilization > 1. + 1e-7
+    }
+
+    // Не оптимизируем неиспользованный запас стали по ПС2.
+    pub(crate) fn criterion(&self) -> f64 {
+        if self.overstress() {
+            self.utilization.max(self.steel_utilization)
+        } else {
+            self.utilization
+        }
+    }
+}
 impl Verification {
+    /// Дополнительный предел ПС1 при завершённом расчёте ПС2.
+    /// При ошибке ПС2 используйте Shell::check_concrete_shear независимо.
+    pub fn concrete_shear_failure(&self) -> Option<ConcreteShearFailure> {
+        self.cracks.as_ref().ok()?.shear_failure
+    }
     pub fn passed(&self) -> bool {
         self.within_area_limits
             && self.strength_failure.is_none()
+            && self.concrete_shear_failure().is_none()
             && self
                 .cracks
                 .as_ref()
-                .is_ok_and(|r| r.utilization <= 1. + 1e-8)
+                .is_ok_and(|r| r.criterion() <= 1. + 1e-8)
     }
 }
 
 impl Shell {
+    /// Проверка совместного предела Nxy и Mxy без расчёта трещин.
+    pub fn check_concrete_shear(
+        &self,
+        d: &[Demand],
+    ) -> Result<Option<ConcreteShearFailure>, String> {
+        combinations(&self.input(d)?)?;
+        Ok(self.concrete_shear_failure(d))
+    }
+    /// Копия сочетания без Mxy в S и SL плиты. Для стен возвращает исходные усилия.
+    /// Нечисловые моменты оставляем для диагностики при проверке ввода.
+    pub fn without_plate_crack_mxy(&self, mut d: Demand) -> Demand {
+        if self.wall.is_none() {
+            for f in [&mut d.normative, &mut d.normative_long] {
+                if f.m[2].is_finite() {
+                    f.m[2] = 0.;
+                }
+            }
+        }
+        d
+    }
+
     pub fn plate(thickness_mm: f64, settings: Settings) -> Self {
         Self {
             thickness_mm,
@@ -95,15 +153,21 @@ impl Shell {
         }
     }
 
+    pub(crate) fn validate_wall_mode(&self) -> Result<(), String> {
+        match (self.wall.is_some(), self.settings.wall_height) {
+            (false,true) => Err("Для учёта продольного изгиба задайте параметры стены".into()),
+            (true,false) => Err("Задана стена при wall_height=false. Используйте Shell::wall или включите wall_height. Для уже учтённых эффектов второго порядка задайте second_order=true.".into()),
+            _=>Ok(())
+        }
+    }
+
     pub(super) fn input(&self, demands: &[Demand]) -> Result<Input, String> {
         self.settings.validate_source()?;
         self.settings.validate(self.thickness_mm)?;
         if demands.is_empty() {
             return Err("Не заданы усилия".into());
         }
-        if self.settings.wall_height && self.wall.is_none() {
-            return Err("Для учёта продольного изгиба задайте параметры стены".into());
-        }
+        self.validate_wall_mode()?;
         if self.wall.is_some_and(|w| {
             !w.height_m.is_finite()
                 || w.height_m <= 0.
@@ -185,6 +249,7 @@ impl Input {
             wall: g.wall,
             second_order: self.includes_second_order(),
         };
+        shell.validate_wall_mode()?;
         let mut local = g.clone();
         local.displays = vec![0];
         local.settings.wall_height = false;

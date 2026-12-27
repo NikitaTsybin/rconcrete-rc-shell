@@ -63,7 +63,11 @@ fn system(
 }
 fn equilibrium([i, j, k, x, y]: [f64; 5]) -> Option<[f64; 2]> {
     let det = i * k - j * j;
-    (det > 1e-10 * (i * k).abs()).then(|| [(k * x - j * y) / det, (i * y - j * x) / det])
+    if det > 1e-10 * (i * k).abs() {
+        Some([(k * x - j * y) / det, (i * y - j * x) / det])
+    } else {
+        None
+    }
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct Value {
@@ -90,7 +94,7 @@ fn widths(scan: &Scan, strip: &ServiceRows, a: f64, f: Forces) -> Option<Vec<Val
     let h = g.h;
     let sec = strip.section(g, true);
     let load = f.angle(a);
-    let (w, ratio, _, _, _) = strip
+    let (w, ratio, _, _, _, _) = strip
         .traced(g, load, &mut vec![], scan.law, None, Some(&mut trace))
         .ok()?;
     let Some(Trace {

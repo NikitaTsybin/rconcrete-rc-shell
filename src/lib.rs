@@ -1529,8 +1529,8 @@ mod tests {
             snapshot
         );
 
-        for stage in 0..3 {
-            assert_eq!(progress.done[stage].load(Ordering::Relaxed), 3);
+        for stage in &progress.done {
+            assert_eq!(stage.load(Ordering::Relaxed), 3);
         }
         let mut job = DesignJob::new(input(), Arc::default(), cancel.clone()).unwrap();
         job.step().unwrap();

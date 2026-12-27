@@ -14,6 +14,32 @@ pub struct Design {
     pub critical: Option<u64>,
     pub iterations: usize,
 }
+// Только для одного вызова run. При второй траектории оптимизатора
+// часть проб совпадает с первой. Для тех же площадей, РСУ, длительности
+// и знака момента повторяется только результат фиксированного старта.
+#[derive(Default)]
+struct ColdStarts {
+    values: std::collections::HashMap<([u64; 4], usize, usize), Option<Solution>>,
+}
+impl ColdStarts {
+    fn get(
+        &mut self,
+        a: Areas,
+        i: usize,
+        k: usize,
+        solve: impl FnOnce() -> Option<Solution>,
+    ) -> Option<Solution> {
+        let key = (a.map(f64::to_bits), i, k);
+        if let Some(v) = self.values.get(&key) {
+            return v.clone();
+        }
+        let v = solve();
+        if self.values.len() < 128 {
+            self.values.insert(key, v.clone());
+        }
+        v
+    }
+}
 struct Search<'a> {
     wall: Option<crate::wall::Prepared>,
     shell: Shell,
@@ -77,33 +103,79 @@ impl Search<'_> {
         }
         Ok(out)
     }
-    fn check_strength(&self, a: Areas, indices: &[usize], fast: bool) -> Result<(), usize> {
+    fn check_strength(&self, a: Areas, indices: &[usize]) -> Result<(), usize> {
+        self.check_from(a, indices, None, None, None)
+    }
+    fn check_from(
+        &self,
+        a: Areas,
+        indices: &[usize],
+        mut probes: Option<&mut ColdStarts>,
+        mut seeds: Option<&mut [[Option<State>; 4]]>,
+        mut deferred: Option<&mut bool>,
+    ) -> Result<(), usize> {
         let Some(&first) = indices.first() else {
             return Ok(());
         };
         let Ok(s) = self.section(a) else {
             return Err(first);
         };
-        for &i in indices {
+        let mut checked = std::collections::HashSet::new();
+        for (slot, &i) in indices.iter().enumerate() {
             let Ok(loads) = self.corrected(i, a) else {
                 return Err(i);
             };
-            for (f, long) in loads {
+            for (k, (f, long)) in loads.into_iter().enumerate() {
                 if zero(f) {
                     continue;
                 }
-                let passed = if fast {
+                // Полная проверка не зависит от старта. Ключ составляем после
+                // поправки момента стены и различаем D и DL. На быстрых пробах
+                // сохраняем индивидуальную историю каждого РСУ.
+                if probes.is_none() && !checked.insert((long, load_key(f))) {
+                    continue;
+                }
+                let passed = if let Some(cache) = probes.as_deref_mut() {
                     let stage = if long {
                         Stage::Sustained
                     } else {
                         Stage::Design
                     };
-                    s.newton(
-                        s.target(f).unwrap(),
-                        s.material(stage),
-                        [-0.005, -0.005, 0., 0., 0., 0.],
-                    )
-                    .is_some_and(|x| x.passed())
+                    let goal = s.target(f).map_err(|_| i)?;
+                    let m = s.material(stage);
+                    // При повторном поиске используем только допустимое состояние
+                    // того же РСУ, длительности и знака момента. Усилия, жёсткость
+                    // и пределы вычисляем заново для фактических площадей.
+                    let seed = seeds.as_deref().and_then(|v| v[slot][k]);
+                    let cold = [-0.005, -0.005, 0., 0., 0., 0.];
+                    let sol = seed
+                        .and_then(|q| s.reduction_equilibrium(goal, m, q))
+                        .or_else(|| cache.get(a, i, k, || s.reduction_equilibrium(goal, m, cold)))
+                        .or_else(|| {
+                            seeds
+                                .as_ref()
+                                .and_then(|_| s.reduction_equilibrium(goal, m, s.steel_seed(goal)))
+                        });
+                    // Отмечаем несходимость до первого допустимого старта.
+                    // При перепроверке границы разрешаем полный поиск, даже
+                    // если за время отсрочки появился тёплый старт.
+                    let sol = sol.or_else(|| {
+                        seeds.as_ref()?;
+                        if let Some(pending) = deferred.as_deref_mut() {
+                            *pending = seed.is_none();
+                            None
+                        } else {
+                            s.solve(goal, stage, None)
+                        }
+                    });
+                    if let Some(ok) = sol.filter(|x| x.passed()) {
+                        if let Some(saved) = seeds.as_deref_mut() {
+                            saved[slot][k] = Some(ok.q);
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     matches!(s.strength_report(f,long),Ok(StrengthReport::Equilibrium(x)) if x.passed())
                 };
@@ -121,6 +193,7 @@ impl Search<'_> {
         let s = self.section(a)?;
         let mut next = a;
         let mut ids = [None; 4];
+        let mut seen = std::collections::HashSet::new();
         for &i in idx {
             let cases = match self.corrected(i, a) {
                 Ok(v) => v,
@@ -142,7 +215,9 @@ impl Search<'_> {
                 }
             };
             for (f, long) in cases {
-                if zero(f) {
+                // Максимумы обновляются строго при росте. Для равных
+                // воздействий определяющим остаётся первое сочетание.
+                if zero(f) || !seen.insert((long, load_key(f))) {
                     continue;
                 }
                 let stage = if long {
@@ -243,15 +318,56 @@ impl Search<'_> {
         }
         // Уточняем раскладку по определяющим сочетаниям. Проверяем всю
         // огибающую после уменьшения. Новый нарушитель пополняет рабочий набор.
-        let mut best = a;
         if !u.is_empty() {
-            if let Err(i) = self.check_strength(a, &u, false) {
+            if let Err(i) = self.check_strength(a, &u) {
                 return Err(format!(
                     "ПС1: не подтверждено сочетание {}",
                     self.demands[i].id
                 ));
             }
+        }
+        let mut probes = ColdStarts::default();
+        let (best, ids) = self.reduce(a, active.clone(), &u, false, &mut probes);
+        let (original, unresolved) = self.optimize(best, &ids, &u, iterations, false);
+        // Вторая траектория нужна при конкуренции РСУ и неподтверждённой
+        // экономии на первой. Отказ добора оставляет резерв доступным.
+        if !self.needs_restart(active.len(), original.as_ref().ok(), unresolved) {
+            return original;
+        }
+        let (other, ids) = self.reduce(a, active, &u, true, &mut probes);
+        let (next, _) = self.optimize(other, &ids, &u, iterations, true);
+        match (original, next) {
+            (Ok(a), Ok(b)) => Ok(if refined::sum(&b) < refined::sum(&a) - 1e-6 {
+                b
+            } else {
+                a
+            }),
+            (Ok(a), _) | (_, Ok(a)) => Ok(a),
+            (Err(e), _) => Err(e),
+        }
+    }
+    fn needs_restart(&self, count: usize, first: Option<&Design>, unresolved: bool) -> bool {
+        if count < 2 {
+            return false;
+        }
+        let Some(first) = first else {
+            return true;
+        };
+        unresolved && refined::sum(first) > self.min.iter().sum::<f64>() + 1e-6
+    }
+
+    fn reduce(
+        &self,
+        a: Areas,
+        mut active: Vec<usize>,
+        u: &[usize],
+        retry: bool,
+        probes: &mut ColdStarts,
+    ) -> (Areas, Vec<usize>) {
+        let mut best = a;
+        if !u.is_empty() {
             for _ in 0..4 {
+                let mut seeds = retry.then(|| vec![[None; 4]; active.len()]);
                 let mut trial = best;
                 for j in 0..4 {
                     if trial[j] <= self.min[j] + 0.015 {
@@ -259,13 +375,53 @@ impl Search<'_> {
                     }
                     let mut low = self.min[j];
                     let mut high = trial[j];
+                    // Несходимость на грубых пробах ещё не означает, что
+                    // площадь недостаточна. Пока увеличиваем её, запоминаем
+                    // такие границы. При первом успехе либо в конце интервала
+                    // уточняем их от ближайшей к дальней, до первого отказа.
+                    let mut pending = Vec::new();
                     for step in 0..8 {
                         let mut b = trial;
                         b[j] = if step == 0 { low } else { (low + high) * 0.5 };
-                        if self.check_strength(b, &active, true).is_ok() {
+                        let mut unresolved = false;
+                        let ok = self
+                            .check_from(
+                                b,
+                                &active,
+                                Some(probes),
+                                seeds.as_deref_mut(),
+                                Some(&mut unresolved),
+                            )
+                            .is_ok();
+                        if ok {
                             high = b[j];
                         } else {
+                            if unresolved {
+                                pending.push((low, b[j]));
+                            } else {
+                                pending.clear();
+                            }
                             low = b[j];
+                        }
+                        if ok || step == 7 || high - low <= 0.015 {
+                            while let Some((prev, x)) = pending.pop() {
+                                b[j] = x;
+                                if self
+                                    .check_from(
+                                        b,
+                                        &active,
+                                        Some(probes),
+                                        seeds.as_deref_mut(),
+                                        None,
+                                    )
+                                    .is_err()
+                                {
+                                    pending.clear();
+                                    break;
+                                }
+                                high = x;
+                                low = prev;
+                            }
                         }
                         if high - low <= 0.015 {
                             break;
@@ -276,7 +432,7 @@ impl Search<'_> {
                 if trial == best {
                     break;
                 }
-                match self.check_strength(trial, &u, false) {
+                match self.check_strength(trial, u) {
                     Ok(()) => {
                         best = trial;
                         break;
@@ -286,24 +442,37 @@ impl Search<'_> {
                 }
             }
         }
-        let (candidate, search) = self.joint_strength(best, &active, &u);
-        let original = self.finish_candidates(candidate, best, &u, iterations);
-        let alternate =
-            search.and_then(|s| self.refine_if_needed(best, candidate, &u, s, original.is_err()));
+        (best, active)
+    }
+    fn optimize(
+        &self,
+        best: Areas,
+        active: &[usize],
+        u: &[usize],
+        iterations: usize,
+        retry: bool,
+    ) -> (Result<Design, String>, bool) {
+        let (candidate, search) = self.joint_strength(best, active, u, retry);
+        let original = self.finish_candidates(candidate, best, u, iterations);
+        // Используем тот же сигнал, что и при уточнении активных ограничений.
+        // Он вычисляется до ПС2, иначе добавки из-за трещин маскируют сходимость ПС1.
+        let unresolved = search.as_ref().is_some_and(|s| s.needed(candidate, false));
+        let alternate = search
+            .and_then(|s| self.refine_if_needed(best, candidate, u, s, original.is_err(), retry));
         // ПС2 может изменить порядок вариантов по расходу. Сравниваем
         // готовые раскладки, сохраняя свой минимум ПС1 для каждой.
         if let Some(b) = alternate {
-            if let Ok(other) = self.finish(b, &u, iterations) {
+            if let Ok(other) = self.finish(b, u, iterations) {
                 if original
                     .as_ref()
                     .ok()
                     .is_none_or(|d| refined::sum(&other) < refined::sum(d) - 1e-6)
                 {
-                    return Ok(other);
+                    return (Ok(other), unresolved);
                 }
             }
         }
-        original
+        (original, unresolved)
     }
     fn finish_candidates(
         &self,
@@ -347,11 +516,12 @@ impl Search<'_> {
                 let mut critical = None;
                 let mut active = Vec::new();
                 let mut use_refined = pass == 0;
+                let mut sweep = service::ServiceSweep::new(&s);
                 for (index, d) in self.demands.iter().enumerate() {
                     if zero(d.normative) && zero(d.normative_long) {
                         continue;
                     }
-                    let service = s.service(d.normative, d.normative_long);
+                    let service = sweep.service(d.normative, d.normative_long);
                     let Ok(v) = service else {
                         use_refined = false;
                         next = std::array::from_fn(|j| next[j].max(a[j] * 1.16));
@@ -403,7 +573,7 @@ impl Search<'_> {
                     continue;
                 }
                 if let Some(i) = (a != best)
-                    .then(|| self.check_strength(a, u, false).err())
+                    .then(|| self.check_strength(a, u).err())
                     .flatten()
                 {
                     if !retried {
@@ -467,6 +637,45 @@ pub(crate) fn design_above(
     bg: [Option<Background>; 4],
     floor: Areas,
 ) -> Result<Design, String> {
+    // Одинаковое множество сочетаний обрабатываем в одном порядке.
+    // Для стен Y закреплена. Для плит используем порядок осей полосовой модели.
+    let mut sorted;
+    let demands = if demands.is_sorted_by_key(|d| d.id) {
+        demands
+    } else {
+        sorted = demands.to_vec();
+        sorted.sort_unstable_by_key(|d| d.id);
+        &sorted
+    };
+    if shell.wall.is_none()
+        && crate::design::axis_order(limits, &bg, demands)
+            .then_with(|| floor[0].total_cmp(&floor[2]))
+            .then_with(|| floor[1].total_cmp(&floor[3]))
+            .is_gt()
+    {
+        let mut loads = demands.to_vec();
+        loads.iter_mut().for_each(crate::design::exchange_loads);
+        let mut limits = limits.clone();
+        let mut bg = bg;
+        let mut floor = floor;
+        limits.rotate_left(2);
+        bg.rotate_left(2);
+        floor.rotate_left(2);
+        let mut result = design_ordered(shell, &loads, &limits, bg, floor)?;
+        result.strength.rotate_left(2);
+        result.rows.rotate_left(2);
+        return Ok(result);
+    }
+    design_ordered(shell, demands, limits, bg, floor)
+}
+
+fn design_ordered(
+    shell: Shell,
+    demands: &[Demand],
+    limits: &RowLayout,
+    bg: [Option<Background>; 4],
+    floor: Areas,
+) -> Result<Design, String> {
     let mut min = [0.; 4];
     let mut max = [0.; 4];
     if demands.is_empty() {
@@ -478,11 +687,8 @@ pub(crate) fn design_above(
     [s.asbx, s.astx, s.asby, s.asty] =
         std::array::from_fn(|i| limits[i].first().map_or(f64::NAN, |r| r.cover_mm));
     shell.settings.validate(shell.thickness_mm)?;
-    if shell.settings.wall_height && shell.wall.is_none() && !shell.second_order {
-        return Err("Для учёта высоты используйте Shell::wall".into());
-    }
-    let mut ids = std::collections::BTreeSet::new();
-    if demands.iter().any(|d| !ids.insert(d.id)) {
+    shell.validate_wall_mode()?;
+    if demands.windows(2).any(|p| p[0].id == p[1].id) {
         return Err("Повторяется номер сочетания".into());
     }
     for i in 0..4 {
@@ -547,4 +753,32 @@ pub(crate) fn design_above(
         }
     }
     search.run()
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn cold_start_reuse_requires_identical_areas_case_and_sign() {
+        let mut memo = ColdStarts::default();
+        let a = [3., 3., 3., 3.];
+        assert!(memo.get(a, 2, 1, || None).is_none());
+        assert!(memo.get(a, 2, 1, || panic!("Повторный вызов")).is_none());
+        let solved = || {
+            Some(Solution {
+                q: [0.; 6],
+                residual: 0.,
+                compression_exceeded: false,
+                steel_exceeded: false,
+            })
+        };
+        assert!(memo.get(a, 2, 0, solved).is_some());
+        assert!(memo.get(a, 2, 3, solved).is_some());
+        assert!(memo.get(a, 1, 1, solved).is_some());
+        for j in 0..4 {
+            let mut changed = a;
+            changed[j] += 1e-12;
+            assert!(memo.get(changed, 2, 1, solved).is_some());
+        }
+    }
 }

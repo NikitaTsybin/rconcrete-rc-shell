@@ -696,7 +696,7 @@ impl Plan<'_> {
 }
 
 // Отражение относительно биссектрисы X,Y. Касательные компоненты не меняют знак.
-fn exchange_loads(d: &mut Demand) {
+pub(crate) fn exchange_loads(d: &mut Demand) {
     for f in [
         &mut d.design,
         &mut d.design_long,
@@ -717,7 +717,7 @@ fn exchange_direction(dir: &mut Option<Direction>) {
 
 // Дискретный поиск может найти несколько равноценных распределений. Фиксируем
 // порядок по физическим данным до построения огибающих, включая этап прочности.
-fn axis_order(
+pub(crate) fn axis_order(
     limits: &RowLayout,
     bg: &[Option<Background>; 4],
     d: &[Demand],
@@ -852,6 +852,7 @@ impl Shell {
         }) {
             return Err("Некорректные усилия".into());
         }
+        self.require_concrete_shear(d)?;
         let mut uls = Vec::new();
         let mut sls = Vec::new();
         for &v in d {
@@ -1054,6 +1055,7 @@ impl Plan<'_> {
             }
         }
         verification.wall_effects = rows::effects(self.shell, &plan.uls, &rows)?;
+        verification.warnings = self.shell.load_warnings(&plan.uls, verification.areas);
         if !verification.passed() {
             return Err("Итоговая проверка трещин и площадей не пройдена".into());
         }
@@ -1098,7 +1100,7 @@ impl Shell {
             })?;
             let a = totals(&rows);
             Ok(Cell {
-                warnings: self.layout_warnings(a),
+                warnings: self.load_warnings(d, a),
                 verified: true,
                 areas: a,
                 strength_areas: Some(a),

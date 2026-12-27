@@ -182,7 +182,7 @@ fn layout(x: f64, y: f64, a: f64) -> RowLayout {
 #[test]
 fn torsion_budget() {
     let shell = Shell::plate(200., covers(35., 35.));
-    for m in [79., 80., 81., 82.] {
+    for m in [69., 70., 71., 72., 79., 80., 81., 82.] {
         let d = [demand(
             Forces {
                 n: [0.; 3],
@@ -190,6 +190,22 @@ fn torsion_budget() {
             },
             [0.9, 0.8, 0.7],
         )];
+        // Исходная серия 79–82 выше физического предела B25. Проверяем
+        // отказ и сохраняем контроль расхода при тех же усилиях для B30.
+        let mut shell = shell;
+        if m > 72.5 {
+            assert!(shell.design(&d).unwrap_err().contains("Mxy"));
+            assert_eq!(
+                shell
+                    .check(&d, [20.; 4])
+                    .unwrap()
+                    .concrete_shear_failure()
+                    .unwrap()
+                    .m_limit,
+                72.5
+            );
+            shell.settings.concrete = 3;
+        }
         let c = shell.design(&d).unwrap();
         println!("Mxy={m}, {:?}", c.areas);
         assert!(c.areas.iter().sum::<f64>() <= 52.8 + 1e-8);

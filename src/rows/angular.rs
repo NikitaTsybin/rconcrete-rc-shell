@@ -12,7 +12,7 @@ impl Shell {
             &mut v,
             confirm_widths(&g, &cases, r, CrackLaw::FullTension, false)?,
         );
-        Ok([v.crack_long, v.crack_short, v.utilization])
+        Ok([v.crack_long, v.crack_short, v.criterion()])
     }
 }
 pub(super) struct Trace {
@@ -39,7 +39,7 @@ pub(super) fn envelope(
     for c in cases {
         let report = scan_case(g, c, rows, law).map_err(|(_, message)| message)?;
         study::update_max(&mut result, report);
-        if early && result.utilization > 1. + 1e-8 {
+        if early && result.criterion() > 1. + 1e-8 {
             break;
         }
     }
@@ -52,7 +52,8 @@ pub(super) fn envelope(
 struct Point {
     gap: [f64; 2],
     angle: f64,
-    width: [f64; 2],
+    // Длительная ширина, кратковременная ширина, деформация стали.
+    width: [f64; 3],
     state: u8,
 }
 
@@ -91,6 +92,7 @@ impl Scan<'_> {
         let width = [
             r.crack_long / self.g.settings.acrcl,
             r.crack_short / self.g.settings.acrcsh,
+            r.steel_utilization,
         ];
         study::update_max(&mut self.best, r);
         self.memo.insert(
@@ -145,7 +147,7 @@ fn compute_case(
         memo: HashMap::new(),
     };
     scan.refined_widths(confirm, reject_only)?;
-    if confirm && !(reject_only && scan.best.utilization > 1. + 1e-8) {
+    if confirm && !(reject_only && scan.best.criterion() > 1. + 1e-8) {
         for a in [case.norm[0], case.long[0]]
             .into_iter()
             .flat_map(Forces::principal_angles)
@@ -170,7 +172,7 @@ pub(super) fn confirm_widths(
         let report = compute_case(g, c, rows, law, true, reject_only)
             .map_err(|(a, msg)| format!("{} · {} · {:.4}°", msg, c.id, a.to_degrees()))?;
         study::update_max(&mut best, report);
-        if reject_only && best.utilization > 1. + 1e-8 {
+        if reject_only && best.criterion() > 1. + 1e-8 {
             break;
         }
     }
@@ -267,7 +269,7 @@ fn early_trial(
     if let (Some(i), Some((_, a))) = (prior, last) {
         let angle = a;
         let sample = service(g, &cases[i..=i], rows, &[angle], true, law)?;
-        if sample.utilization > 1. + 1e-8 {
+        if sample.criterion() > 1. + 1e-8 {
             MEMO.with(|m| m.borrow_mut().as_mut().unwrap().stats[3] += 1);
             return Ok(sample);
         }
@@ -277,7 +279,7 @@ fn early_trial(
         .chain((0..cases.len()).filter(|i| Some(*i) != prior))
     {
         let r = scan_case(g, &cases[i], rows, law).map_err(|(_, msg)| msg)?;
-        if r.utilization > 1. + 1e-8 {
+        if r.criterion() > 1. + 1e-8 {
             if let Some(d) = r.critical {
                 MEMO.with(|m| {
                     if let Some(t) = m.borrow_mut().as_mut() {
@@ -319,7 +321,7 @@ fn width_peaks<E>(mut eval: impl FnMut(usize) -> Result<Point, E>) -> Result<Vec
         let r = points[(j + 2) % 60];
         out.push(a);
         if a.state != b.state
-            || (0..2).any(|k| {
+            || (0..3).any(|k| {
                 local_peak(l.width[k], a.width[k], b.width[k])
                     || local_peak(a.width[k], b.width[k], r.width[k])
                     || a.width[k].max(b.width[k]) >= 0.89
@@ -411,7 +413,7 @@ impl Scan<'_> {
             let mut out = Vec::with_capacity(180);
             for j in 0..180 {
                 out.push(self.at((j as f64).to_radians())?);
-                if reject_only && self.best.utilization > 1. + 1e-8 {
+                if reject_only && self.best.criterion() > 1. + 1e-8 {
                     return Ok(());
                 }
             }
@@ -424,6 +426,7 @@ impl Scan<'_> {
         let top = [
             self.best.crack_long / self.g.settings.acrcl,
             self.best.crack_short / self.g.settings.acrcsh,
+            self.best.steel_utilization,
         ];
         // Inspect both sides of a change in crack state or full tension.
         // In particular, the kink at epsilon_min=0 may sit just inside
@@ -469,6 +472,9 @@ impl Scan<'_> {
                 r.angle += PI;
             }
             for (k, &bound) in top.iter().enumerate() {
+                if k == 2 && m.width[k] < 0.8 {
+                    continue;
+                }
                 if local_peak(l.width[k], m.width[k], r.width[k])
                     && m.width[k] >= 0.80 * bound.min(1.)
                 {
@@ -479,7 +485,7 @@ impl Scan<'_> {
         Ok(())
     }
     fn zoom(&mut self, mut l: Point, mut m: Point, mut r: Point, k: usize) -> Result<(), Failure> {
-        if gradient::stationary(self, l, m, r, k)? {
+        if k < 2 && gradient::stationary(self, l, m, r, k)? {
             return Ok(());
         }
         // Retain every evaluation in the envelope, including wrap-around.
@@ -523,7 +529,7 @@ mod refine_tests {
             Ok::<_, ()>(Point {
                 gap: [-1.; 2],
                 angle: (i as f64).to_radians(),
-                width: [hill(46, 0.96).max(hill(62, 1.02)), hill(179, 0.93)],
+                width: [hill(46, 0.96).max(hill(62, 1.02)), hill(179, 0.93), 0.],
                 state: 0,
             })
         })
@@ -537,7 +543,7 @@ mod refine_tests {
             Ok::<_, ()>(Point {
                 gap: [-1.; 2],
                 angle: i as f64,
-                width: [0.3, 0.2],
+                width: [0.3, 0.2, 0.],
                 state: u8::from(i >= 12),
             })
         })
@@ -581,7 +587,7 @@ pub(super) fn around(
     let mut m = p[strongest];
     let k = usize::from(m.width[1] > m.width[0]);
     if gradient::stationary(&mut scan, p[strongest - 1], m, p[strongest + 1], k).ok()? {
-        return Some(scan.best.utilization);
+        return Some(scan.best.criterion());
     }
     let mut step = 1_f64.to_radians();
     for _ in 0..14 {
@@ -594,7 +600,7 @@ pub(super) fn around(
             }
         }
     }
-    Some(scan.best.utilization)
+    Some(scan.best.criterion())
 }
 
 // One layout at a time in the existing per-element cache. Key by the exact
@@ -644,7 +650,7 @@ fn separate_long_widths_by_layout_angle_and_actions() {
         let at = |q: &RowLayout, a, n| {
             long_width(q, CrackLaw::FullTension, a, [n, 2.], || {
                 count.set(count.get() + 1);
-                Ok((vec![count.get() as f64], 0., false, -1., false))
+                Ok((vec![count.get() as f64], 0., false, -1., false, 0.))
             })
             .unwrap()
             .0[0]
@@ -681,7 +687,7 @@ pub(super) fn local_report(
     for j in -6..=6 {
         points.push(scan.at((centre + j as f64).to_radians()).ok()?);
     }
-    for k in 0..2 {
+    for k in 0..3 {
         let i =
             (0..points.len()).max_by(|&a, &b| points[a].width[k].total_cmp(&points[b].width[k]))?;
         let peak = points[i].width[k];

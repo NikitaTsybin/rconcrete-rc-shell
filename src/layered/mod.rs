@@ -24,6 +24,14 @@ pub use solver::Solution;
 pub type State = [f64; 6];
 type Forces = [f64; 6];
 
+// Точное совпадение всех компонент, включая знак нуля. Близкие усилия
+// могут лежать по разные стороны границы трещинообразования.
+fn load_key(f: Load) -> [u64; 6] {
+    let [x, y, xy] = f.n;
+    let [mx, my, mxy] = f.m;
+    [x, y, xy, mx, my, mxy].map(f64::to_bits)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stage {
     Design,

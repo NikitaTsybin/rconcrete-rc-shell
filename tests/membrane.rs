@@ -55,7 +55,16 @@ fn coupled_membrane_against_fixed_layout_check() {
                 normative: Forces::default(),
                 normative_long: Forces::default(),
             };
-            let strip = boundary(|q| shell.check(&[load(q)], a).unwrap().passed());
+            // Измеряем старую границу отдельных полос и полную проверку раздельно.
+            let strip = boundary(|q| {
+                shell
+                    .check(&[load(q)], a)
+                    .unwrap()
+                    .strength_failure
+                    .is_none()
+            });
+            let checked = boundary(|q| shell.check(&[load(q)], a).unwrap().passed());
+            assert!((checked - coupled).abs() < 2e-5);
             let rows = std::array::from_fn(|i| {
                 vec![BarRow {
                     cover_mm: if i < 2 { 30. } else { 40. },
@@ -75,7 +84,7 @@ fn coupled_membrane_against_fixed_layout_check() {
             if strip > coupled + 0.01 {
                 let d = load((strip + coupled) / 2.);
                 println!(
-                    "Между границами rho={rho} p={p} KM={} WoodK={} Combined={:?}",
+                    "Между границами rho={rho} p={p} проверка с пределом бетона={} WoodK={} Combined={:?}",
                     shell.check(&[d], a).unwrap().passed(),
                     shell
                         .wood_limit(&[d], &rows, WoodRule::Variable)

@@ -58,7 +58,8 @@ fn actual_vertical_layers_control_both_signs_and_durations() {
     assert!(s.check(&[d], [5.; 4]).unwrap().wall_effects.is_empty());
     s.second_order = false;
     s.settings.wall_height = false;
-    assert!(s.check(&[d], [5.; 4]).unwrap().wall_effects.is_empty());
+    assert!(s.check(&[d], [5.; 4]).unwrap_err().contains("wall_height"));
+    assert!(s.design(&[d]).unwrap_err().contains("wall_height"));
 }
 
 #[test]
@@ -134,6 +135,9 @@ fn nonzero_display_and_crack_correction_match_single_section() {
         nonlinear_offset: None,
         second_order: Some(false),
     };
+    let mut invalid = input.clone();
+    invalid.groups[1].settings.wall_height = false;
+    assert!(invalid.section(1).err().unwrap().contains("wall_height"));
     let (shell, demands) = input.section(1).unwrap();
     let out = run(input, Default::default(), Default::default()).unwrap();
     assert!(out.errors.is_empty(), "{:?}", out.errors);

@@ -178,6 +178,22 @@ fn angular_finds_missed_integer_and_fractional_directions() {
         let f = s.check(&[d], old).unwrap().strength_failure.unwrap();
         assert_eq!(f.combination, d.id);
         assert!((f.angle_rad.to_degrees() - angle).abs() < 1e-6);
+        // Для 1278 проверка направления выше по-прежнему на исходном B15.
+        // Подбор при |Mxy| > 95,625 невозможен. Повторяем его для B25.
+        let mut s = s;
+        if d.id == 1278 {
+            assert!(s
+                .design_with_method(&[d], DesignMethod::Angular)
+                .unwrap_err()
+                .contains("Nxy"));
+            let failure = s
+                .check(&[d], old)
+                .unwrap()
+                .concrete_shear_failure()
+                .unwrap();
+            assert_eq!(failure.m_limit, 95.625);
+            s.settings.concrete = 2;
+        }
         let c = s.design_with_method(&[d], DesignMethod::Angular).unwrap();
         assert!(s.check(&[d], c.areas).unwrap().passed());
         assert!(s

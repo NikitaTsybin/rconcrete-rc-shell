@@ -142,7 +142,8 @@ struct Projection<P> {
     cover: [f64; 2],
 }
 
-type RowWidths = (Vec<f64>, f64, bool, f64, bool);
+// Ширины, отношение нагрузок, растяжение, зазор, осевая ветвь, использование стали.
+type RowWidths = (Vec<f64>, f64, bool, f64, bool, f64);
 impl<P> Projection<P> {
     fn section(&self, g: &Group, service: bool) -> ndm::Section {
         g.settings
@@ -246,16 +247,33 @@ impl ServiceRows {
         #[allow(unused_variables, unused_mut)] mut probe: Option<&mut Vec<[f64; 7]>>,
         trace: Option<&mut Option<angular::Trace>>,
     ) -> Result<RowWidths, String> {
+        let steel_ratio = |s: ndm::State| {
+            self.bars
+                .iter()
+                .map(|&(_, z)| (s.e + s.k * z).abs())
+                .fold(0., f64::max)
+                * 200_000.
+                / STEEL[g.settings.steel].3
+        };
         let mut out = vec![0.; self.bars.len()];
         if load.iter().all(|v| v.abs() < 1e-10) {
-            return Ok((out, 0., false, -1., false));
+            return Ok((out, 0., false, -1., false, 0.));
         }
         let sec = self.section(g, true);
         let boundary = {
             use crate::strain::Trial;
             let candidate = sec.strain_trial(load, &self.bars);
             match candidate {
-                Trial::Clear(t) => return Ok((out, 0., false, t.e - sec.beta_crack(t.k), false)),
+                Trial::Clear(t) => {
+                    return Ok((
+                        out,
+                        0.,
+                        false,
+                        t.e - sec.beta_crack(t.k),
+                        false,
+                        steel_ratio(t),
+                    ))
+                }
                 Trial::Crack(b) => Some(b),
                 Trial::Retry => sec.row_crack_ray(load, &self.bars, true, Some(grid)),
             }
@@ -266,10 +284,11 @@ impl ServiceRows {
                 k: t.k / k,
                 residual: 0.,
             });
-            sec.row_equilibrium(load, &self.bars, true, seed)
+            let t = sec
+                .row_equilibrium(load, &self.bars, true, seed)
                 .ok_or("Нет равновесия до образования трещин")?;
             let ratio = 0.;
-            return Ok((out, ratio, false, -1., false));
+            return Ok((out, ratio, false, -1., false, steel_ratio(t)));
         };
         // Критерий образования при фактической нагрузке одинаков для обоих вариантов.
         let mut path = g.settings.crack_path;
@@ -324,10 +343,11 @@ impl ServiceRows {
                 state,
             })
         }
+        let steel = steel_ratio(crc).max(steel_ratio(state));
         let phi3 = match law {
             CrackLaw::FullTension => {
                 let Some(phi) = service_phi3(state, sec) else {
-                    return Ok((out, 1. / lambda, false, 0., fraction == 0.));
+                    return Ok((out, 1. / lambda, false, 0., fraction == 0., steel));
                 };
                 phi
             }
@@ -395,6 +415,7 @@ impl ServiceRows {
             full_tension(state, g.h),
             0.,
             fraction == 0.,
+            steel,
         ))
     }
 }
@@ -498,6 +519,19 @@ fn service_scan(
             } else {
                 calc(l)?
             };
+            let steel = full.5.max(long.5);
+            let previous = report.criterion();
+            report.steel_utilization = report.steel_utilization.max(steel);
+            if report.criterion() > previous {
+                report.critical = Some(Direction {
+                    combination: c.id,
+                    angle_rad: angle,
+                });
+                report.governing_crack = c.id;
+            }
+            if steel > 1. + 1e-7 {
+                peak = steel;
+            }
             report.crack_ratio = report.crack_ratio.max(full.1).max(long.1);
             for (a, b) in full.0.iter().zip(&long.0) {
                 // Combine widths for the same row before enveloping.
@@ -510,15 +544,16 @@ fn service_scan(
                 report.crack_long = report.crack_long.max(lg);
                 let ratio = (sh / g.settings.acrcsh).max(lg / g.settings.acrcl);
                 peak = peak.max(ratio);
-                if ratio > report.utilization {
-                    report.utilization = ratio;
+                let previous = report.criterion();
+                report.utilization = report.utilization.max(ratio);
+                if report.criterion() > previous {
                     report.critical = Some(Direction {
                         combination: c.id,
                         angle_rad: angle,
                     });
                     report.governing_crack = c.id;
                 }
-                if early && ratio > 1. + 1e-8 {
+                if early && report.criterion() > 1. + 1e-8 {
                     return Ok(report);
                 }
             }
@@ -576,7 +611,7 @@ impl Shell {
         let min = g.settings.minimum_percent * g.h / 10.;
         let max = g.settings.area_limit(g.h);
         Ok(Verification {
-            warnings: self.layout_warnings(areas),
+            warnings: self.load_warnings(demands, areas),
             areas,
             within_area_limits: areas.iter().all(|a| *a >= min - 1e-10 && *a <= max + 1e-10),
             strength_failure: if confirm {
@@ -588,7 +623,11 @@ impl Shell {
                 angular::confirm_widths(&g, &cases, rows, law, reject_only)
             } else {
                 angular::envelope(&g, &cases, rows, &angles, false, law)
-            },
+            }
+            .map(|mut report| {
+                report.shear_failure = self.concrete_shear_failure(demands);
+                report
+            }),
             wall_effects,
         })
     }
@@ -685,7 +724,7 @@ impl Search<'_> {
                                 true,
                                 self.law,
                             )?
-                            .utilization
+                            .criterion()
                                 > 1. + 1e-8
                             {
                                 return Ok(false);
@@ -702,7 +741,7 @@ impl Search<'_> {
                     }
                     let r = angular::scan_case(self.group, &self.raw[ci], &rows, self.law)
                         .map_err(|(_, msg)| msg)?;
-                    if r.utilization > 1. + 1e-8 {
+                    if r.criterion() > 1. + 1e-8 {
                         return Ok(false);
                     }
                 }
@@ -711,7 +750,7 @@ impl Search<'_> {
             if cracks && !self.critical.is_empty() {
                 for &(ci, angle) in &self.critical {
                     let c = std::slice::from_ref(&self.raw[ci]);
-                    if service(self.group, c, &rows, &[angle], true, self.law)?.utilization
+                    if service(self.group, c, &rows, &[angle], true, self.law)?.criterion()
                         > 1. + 1e-8
                     {
                         return Ok(false);
@@ -730,7 +769,7 @@ impl Search<'_> {
                 return Ok(true);
             }
             Ok(
-                angular::envelope(self.group, &cases, &rows, &angles, true, self.law)?.utilization
+                angular::envelope(self.group, &cases, &rows, &angles, true, self.law)?.criterion()
                     <= 1. + 1e-8,
             )
         };
@@ -1382,7 +1421,7 @@ mod tests {
                 .unwrap()
                 .cracks
                 .unwrap()
-                .utilization
+                .criterion()
                 > 1.
         );
         let normal = service(&group, &cases, &rows, &integer, false, CrackLaw::Sign).unwrap();
@@ -1391,7 +1430,7 @@ mod tests {
             .unwrap()
             .cracks
             .unwrap();
-        assert!(r.utilization >= normal.utilization);
+        assert!(r.criterion() >= normal.criterion());
         // Independent dense scan of the physical layers. The previous fixture
         // used the centroid of each X/Y pair and gives a different stress field.
         let dense: Vec<_> = (0..18000).map(|i| (i as f64 / 100.).to_radians()).collect();
@@ -1404,7 +1443,7 @@ mod tests {
         );
         assert!((r.crack_long - scan.crack_long).abs() < 2e-5);
         assert!((angle - grid_angle).abs() < 0.03);
-        assert!(r.utilization > normal.utilization);
+        assert!(r.criterion() > normal.criterion());
         let s = shell.study_widths(&d, &rows).unwrap();
         assert!((s.widths[0][0] - normal.crack_long).abs() < 1e-10);
         assert!(s.widths[1][0] < normal.crack_long);
@@ -1418,7 +1457,7 @@ mod tests {
                 .unwrap();
             let reference = service(&group, &cases, &rows, &dense, false, law).unwrap();
             eprintln!("{law:?} adaptive {adaptive:?} dense {reference:?}");
-            assert!(adaptive.utilization + 0.0001 >= reference.utilization);
+            assert!(adaptive.criterion() + 0.0001 >= reference.criterion());
             assert!(adaptive.crack_long + 0.00003 >= reference.crack_long);
             assert!(adaptive.crack_short + 0.00004 >= reference.crack_short);
         }

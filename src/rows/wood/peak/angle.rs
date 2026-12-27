@@ -195,10 +195,7 @@ pub(super) fn bracket(
     let Some(right) = at((best + 1) % 180)? else {
         return Ok(false);
     };
-    if l.score.max(r.score) < mid.score.max(left.score).max(right.score) {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(l.score.max(r.score) >= mid.score.max(left.score).max(right.score))
 }
 
 // Оба края уже ограничены целыми градусами. На смене определяющей

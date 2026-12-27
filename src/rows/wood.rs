@@ -737,9 +737,9 @@ impl Shell {
                             first = Some((ci, a));
                             break;
                         }
-                        Ok(r) if r.utilization > worst => {
+                        Ok(r) if r.criterion() > worst => {
                             if let Some(direction) = r.critical {
-                                worst = r.utilization;
+                                worst = r.criterion();
                                 governing = Some((ci, direction.angle_rad));
                             }
                         }

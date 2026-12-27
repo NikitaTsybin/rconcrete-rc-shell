@@ -48,11 +48,47 @@ impl Service {
     }
 }
 
+#[derive(Clone)]
 struct Response {
     crack: Option<Crack>,
     applied: Solution,
     widths: Vec<Width>,
     overstress: bool,
+}
+
+// Один проход по РСУ на неизменном сечении. В S и SL отклик на
+// одинаковые усилия один и тот же. Коэффициенты длительности применяются
+// при сборке каждой пары. Изменение армирования создаёт новый проход.
+pub(super) struct ServiceSweep<'a> {
+    section: &'a Section,
+    values: std::collections::HashMap<[u64; 6], Response>,
+}
+
+impl<'a> ServiceSweep<'a> {
+    pub(super) fn new(section: &'a Section) -> Self {
+        Self {
+            section,
+            values: Default::default(),
+        }
+    }
+
+    fn response(&mut self, f: Load) -> Result<Response, String> {
+        let key = load_key(f);
+        if let Some(value) = self.values.get(&key) {
+            return Ok(value.clone());
+        }
+        let value = self.section.service_response(f)?;
+        if self.values.len() < 64 {
+            self.values.insert(key, value.clone());
+        }
+        Ok(value)
+    }
+
+    pub(super) fn service(&mut self, full: Load, sustained: Load) -> Result<Service, String> {
+        let a = self.response(full).map_err(|s| format!("S. {s}"))?;
+        let b = self.response(sustained).map_err(|s| format!("SL. {s}"))?;
+        Ok(self.section.combine(a, b))
+    }
 }
 
 fn onset(q: State) -> Option<(f64, i8)> {
@@ -305,6 +341,10 @@ impl Section {
         let b = self
             .service_response(sustained)
             .map_err(|s| format!("SL. {s}"))?;
+        Ok(self.combine(a, b))
+    }
+
+    fn combine(&self, a: Response, b: Response) -> Service {
         let mut long_mm = 0_f64;
         let mut short_mm = 0_f64;
         let rows = self
@@ -326,7 +366,7 @@ impl Section {
                 }
             })
             .collect();
-        Ok(Service {
+        Service {
             full: a.applied,
             sustained: b.applied,
             crack_full: a.crack,
@@ -336,6 +376,6 @@ impl Section {
             short_mm,
             utilization: (long_mm / self.settings.acrcl).max(short_mm / self.settings.acrcsh),
             overstress: a.overstress || b.overstress,
-        })
+        }
     }
 }
