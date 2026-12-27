@@ -10,6 +10,42 @@ fn row(cover_mm: f64, diameter_mm: f64, area_cm2: f64) -> BarRow {
         area_cm2,
     }
 }
+fn solve(
+    shell: Shell,
+    limits: RowLayout,
+    bg: Option<Background>,
+    inputs: &[(u64, [f64; 6], [f64; 6])],
+    cap: f64,
+    delta: f64,
+) -> [f64; 4] {
+    let forces = |v: &[f64; 6]| {
+        let a = |i: usize| v[i] * 9.80665;
+        let h = shell.thickness_mm / 1000.;
+        Load {
+            n: [a(0) * h, a(1) * h, a(2) * h],
+            m: [a(3), a(4) + delta, a(5)],
+        }
+    };
+    let loads: Vec<_> = inputs
+        .iter()
+        .map(|(id, f, g)| Demand {
+            id: *id,
+            design: forces(f),
+            design_long: forces(g),
+            normative: Load::default(),
+            normative_long: Load::default(),
+        })
+        .collect();
+    let r = design(shell, &loads, &limits, [bg; 4]).unwrap();
+    assert!(shell
+        .check_layered_strength_rows(&loads, &r.rows)
+        .unwrap()
+        .is_none());
+    let a = r.rows.map(|g| g.iter().map(|r| r.area_cm2).sum::<f64>());
+    assert!(a.iter().sum::<f64>() < cap, "{a:?}");
+    a
+}
+
 fn check(
     shell: Shell,
     limits: RowLayout,
@@ -18,34 +54,7 @@ fn check(
     cap: f64,
     max_change: f64,
 ) {
-    let solve = |delta: f64| {
-        let forces = |v: &[f64; 6]| {
-            let a = |i: usize| v[i] * 9.80665;
-            let h = shell.thickness_mm / 1000.;
-            Load {
-                n: [a(0) * h, a(1) * h, a(2) * h],
-                m: [a(3), a(4) + delta, a(5)],
-            }
-        };
-        let loads: Vec<_> = inputs
-            .iter()
-            .map(|(id, f, g)| Demand {
-                id: *id,
-                design: forces(f),
-                design_long: forces(g),
-                normative: Load::default(),
-                normative_long: Load::default(),
-            })
-            .collect();
-        let r = design(shell, &loads, &limits, [bg; 4]).unwrap();
-        assert!(shell
-            .check_layered_strength_rows(&loads, &r.rows)
-            .unwrap()
-            .is_none());
-        let a = r.rows.map(|g| g.iter().map(|r| r.area_cm2).sum::<f64>());
-        assert!(a.iter().sum::<f64>() < cap, "{a:?}");
-        a
-    };
+    let solve = |delta| solve(shell, limits.clone(), bg, inputs, cap, delta);
     let a = solve(0.);
     for delta in [-1e-10, 1e-10] {
         let b = solve(delta);
@@ -229,11 +238,26 @@ fn small_step_from_outside_keeps_searching_for_a_feasible_point() {
     ]"#).unwrap();
     // Сравниваем эквивалентные способы вычисления фона. Порядок
     // операций стенда С5 меняет последний бит относительно 4π.
-    check(shell, limits.clone(), Some(bg), &pairs, 134.10, 0.002);
+    let first = (limits.clone(), bg);
     let area = |d: f64, step: f64| std::f64::consts::PI * d * d / 4. * 10. / step;
     bg.area_cm2 = area(20., 250.);
     for (i, rows) in limits.iter_mut().enumerate() {
         rows[0].area_cm2 = bg.area_cm2 + area(if i % 2 == 0 { 32. } else { 28. }, 125.);
     }
-    check(shell, limits, Some(bg), &pairs, 134.10, 1e-3)
+    // У почти равноценных минимумов шаг может перераспределять площадь
+    // между группами. Ограничиваем их полный размах порогом серии С5
+    // (0,01 см²/м), а изменение целевой функции — точностью шага поиска.
+    let mut lo = [f64::INFINITY; 5];
+    let mut hi = [f64::NEG_INFINITY; 5];
+    for (limits, bg) in [first, (limits, bg)] {
+        for delta in [0., -1e-10, 1e-10, -2e-10, 2e-10, -5e-10, 5e-10] {
+            let a = solve(shell, limits.clone(), Some(bg), &pairs, 134.10, delta);
+            for (j, value) in a.into_iter().chain([a.iter().sum::<f64>()]).enumerate() {
+                lo[j] = lo[j].min(value);
+                hi[j] = hi[j].max(value);
+            }
+        }
+    }
+    assert!(hi[4] - lo[4] < 1e-4, "Σ {lo:?} .. {hi:?}");
+    assert!((0..4).all(|j| hi[j] - lo[j] < 0.01), "{lo:?} .. {hi:?}");
 }
