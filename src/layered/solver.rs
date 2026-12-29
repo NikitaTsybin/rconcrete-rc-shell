@@ -66,7 +66,7 @@ impl Section {
             q,
             residual,
             compression_exceeded: limit::boundary(q.map(|e| e / (1. + 1e-9)), false).is_some(),
-            steel_exceeded: self.rows.iter().any(|b| b.strain(q).abs() > 25. + 1e-8),
+            steel_exceeded: (0..self.rows.len()).any(|i| self.strain_at(i, q).abs() > 25. + 1e-8),
         }
     }
     pub(super) fn newton(&self, target: Forces, m: Material, q: State) -> Option<Solution> {
@@ -229,6 +229,21 @@ impl Section {
     // Упругий старт от всех фактических рядов по двум осям. Сдвиг задаём
     // так, чтобы на гранях появилась сжатая диагональ, если это необходимо.
     pub(super) fn steel_seed(&self, target: Forces) -> State {
+        if !self.vectors.is_empty() {
+            let mut k = [[0.; 6]; 6];
+            for (i, b) in self.rows.iter().enumerate() {
+                let p = self.vector(i);
+                let v: [f64; 6] = std::array::from_fn(|j| p[j % 3] * if j < 3 { 1. } else { b.t });
+                for u in 0..6 {
+                    for j in 0..6 {
+                        k[u][j] += 20. * b.area * v[u] * v[j];
+                    }
+                }
+            }
+            if let Some(seed) = linear(k, target).filter(|x| norm(*x) <= 200.) {
+                return seed;
+            }
+        }
         let mut q = [0.; 6];
         for axis in 0..2 {
             let (mut a, mut b, mut d) = (0., 0., 0.);

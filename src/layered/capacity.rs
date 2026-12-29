@@ -58,7 +58,11 @@ impl std::fmt::Display for RayLimit {
             Governing::Steel { group, index } => write!(
                 f,
                 "арматура {}, грань {}, ряд {}",
-                if group < 2 { "X" } else { "Y" },
+                match group {
+                    0 | 1 => "X",
+                    2 | 3 => "Y",
+                    _ => "наклонная",
+                },
                 if group % 2 == 0 { "−Z" } else { "+Z" },
                 index + 1
             ),
@@ -129,11 +133,13 @@ impl Section {
         if let Some((angle_rad, face)) = limit::governing(q.map(|v| v / (1. + 1e-9)), false) {
             return Some(Governing::Concrete { face, angle_rad });
         }
-        let row = self
-            .rows
-            .iter()
-            .max_by(|a, b| a.strain(q).abs().total_cmp(&b.strain(q).abs()))?;
-        (row.strain(q).abs() > 25. + 1e-8).then_some(Governing::Steel {
+        let index = (0..self.rows.len()).max_by(|&a, &b| {
+            self.strain_at(a, q)
+                .abs()
+                .total_cmp(&self.strain_at(b, q).abs())
+        })?;
+        let row = &self.rows[index];
+        (self.strain_at(index, q).abs() > 25. + 1e-8).then_some(Governing::Steel {
             group: row.group,
             index: row.index,
         })

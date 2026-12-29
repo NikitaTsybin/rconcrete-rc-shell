@@ -1,0 +1,7 @@
+[
+  {"id": 1, "face": "MinusZ", "cover_mm": 50, "angle_deg": 0, "area_cm2": 10, "diameter_mm": 16},
+  {"id": 2, "face": "MinusZ", "cover_mm": 70, "angle_deg": 90, "area_cm2": 10, "diameter_mm": 16},
+  {"id": 3, "face": "PlusZ", "cover_mm": 50, "angle_deg": 90, "area_cm2": 10, "diameter_mm": 16},
+  {"id": 4, "face": "PlusZ", "cover_mm": 70, "angle_deg": 0, "area_cm2": 10, "diameter_mm": 16},
+  {"id": 5, "face": "MinusZ", "cover_mm": 90, "angle_deg": 30, "area_cm2": 8, "diameter_mm": 16}
+]

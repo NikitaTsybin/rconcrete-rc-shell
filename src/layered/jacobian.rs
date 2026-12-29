@@ -183,16 +183,19 @@ impl Section {
             add(t, w, self.h * w, k);
         }
         let sign = -self.h / 2000.;
-        for bar in &self.rows {
+        for (i, bar) in self.rows.iter().enumerate() {
             let mut k = piece(pos(bar.t), [0.; 3], m);
-            let e = 200. * bar.strain(q);
-            let j = bar.axis();
+            let e = 200. * self.strain_at(i, q);
+            let p = self.vector(i);
             if e > -m.rsc && e < m.rs {
-                k[0][j][j] -= 200000.;
+                for u in 0..3 {
+                    for v in 0..3 {
+                        k[0][u][v] -= 200000. * p[u] * p[v];
+                    }
+                }
             }
             add(bar.t, 0., -0.1 * bar.area, k);
-            let mut df = kernel::stress_at(q, bar.t, m).map(|s| -s);
-            df[j] += bar.stress(q, m);
+            let df = self.bar_delta(i, q, m);
             bars.push(std::array::from_fn(|i| {
                 0.1 * df[i % 3] * if i < 3 { 1. } else { bar.t * sign }
             }));

@@ -12,6 +12,7 @@ pub use service_gradient::WidthGradient;
 mod kernel;
 mod limit;
 pub use design::{design, Design};
+pub mod oriented;
 mod service;
 mod solver;
 mod tangent;
@@ -98,6 +99,7 @@ pub struct Section {
     h: f64,
     settings: Settings,
     rows: Vec<Row>,
+    vectors: Vec<[f64; 3]>,
     within_area_limits: bool,
 }
 #[derive(Debug)]
@@ -182,6 +184,7 @@ impl Section {
             h,
             settings,
             rows,
+            vectors: Vec::new(),
             within_area_limits: within,
         })
     }
@@ -223,9 +226,8 @@ impl Section {
         for x in &mut r[3..] {
             *x *= 2000. / self.h;
         }
-        for bar in &self.rows {
-            let mut delta = kernel::stress_at(q, bar.t, m).map(|s| -s);
-            delta[bar.axis()] += bar.stress(q, m);
+        for (i, bar) in self.rows.iter().enumerate() {
+            let delta = self.bar_delta(i, q, m);
             for j in 0..3 {
                 let f = 0.1 * bar.area * delta[j];
                 r[j] += f;

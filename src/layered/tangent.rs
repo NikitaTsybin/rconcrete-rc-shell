@@ -4,7 +4,7 @@ use super::*;
 impl Section {
     pub(super) fn tangent(&self, q: State, m: Material) -> [[f64; 6]; 6] {
         let mut a = [[0.; 6]; 6];
-        let mut add = |t: f64, weight: f64, bar: Option<&Row>| {
+        let mut add = |t: f64, weight: f64, bar: Option<usize>| {
             let [ex, ey, g] = std::array::from_fn(|i| (q[i] + t * q[i + 3]) * 0.0005);
             let (c, x, y) = (ex + ey, ex - ey, g);
             let r = (x * x + y * y).sqrt();
@@ -22,10 +22,10 @@ impl Section {
                 u + v
             };
             let mut steel = [0.; 3];
-            if let Some(b) = bar {
-                let e = b.strain(q) * 200.;
+            if let Some(idx) = bar {
+                let e = 200. * self.strain_at(idx, q);
                 if e > -m.rsc && e < m.rs {
-                    steel[b.axis()] = 200000.;
+                    steel = self.vector(idx);
                 }
             }
             for i in 0..3 {
@@ -33,7 +33,7 @@ impl Section {
                     let value = weight
                         * 0.001
                         * (u * p[i] * p[j] + v * l[i] * l[j] + z * w[i] * w[j]
-                            - if i == j { steel[i] } else { 0. });
+                            - 200000. * steel[i] * steel[j]);
                     a[i][j] += value;
                     a[i][j + 3] += value * t;
                     a[i + 3][j + 3] += value * t * t;
@@ -54,8 +54,8 @@ impl Section {
             }
             lo = hi;
         }
-        for b in &self.rows {
-            add(b.t, -0.1 * b.area, Some(b));
+        for (i, b) in self.rows.iter().enumerate() {
+            add(b.t, -0.1 * b.area, Some(i));
         }
         for i in 0..3 {
             for j in i..3 {
