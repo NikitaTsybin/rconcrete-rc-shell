@@ -468,7 +468,7 @@ impl Frame {
         })
     }
     fn local(&self, mut f: super::Forces) -> super::Forces {
-        for a in f.chunks_exact_mut(3) {
+        for a in f.as_chunks_mut::<3>().0 {
             let (mean, d, t) = ((a[0] + a[1]) * 0.5, (a[0] - a[1]) * 0.5, a[2]);
             let v = self.cos2 * d + self.sin2 * t;
             a[0] = mean + v;
@@ -478,7 +478,7 @@ impl Frame {
         f
     }
     fn global(&self, mut q: State) -> State {
-        for a in q.chunks_exact_mut(3) {
+        for a in q.as_chunks_mut::<3>().0 {
             let (mean, d, g) = ((a[0] + a[1]) * 0.5, (a[0] - a[1]) * 0.5, a[2]);
             let v = self.cos2 * d - self.sin2 * g * 0.5;
             a[0] = mean + v;
