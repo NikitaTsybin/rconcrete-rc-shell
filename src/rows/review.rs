@@ -41,6 +41,15 @@ impl Shell {
     // τxy экстремальный первый момент даёт эпюра ±Rb/2 с одной сменой знака.
     // Это только необходимое условие. Оба усилия берём из одного состояния.
     pub(crate) fn concrete_shear_failure(&self, d: &[Demand]) -> Option<ConcreteShearFailure> {
+        self.concrete_shear_failure_by(d, |v| v[2])
+    }
+
+    /// Обе компоненты проецируются в одни оси для одного сочетания и длительности.
+    pub(crate) fn concrete_shear_failure_by(
+        &self,
+        d: &[Demand],
+        xy: impl Fn([f64; 3]) -> f64,
+    ) -> Option<ConcreteShearFailure> {
         let h = self.thickness_mm;
         for c in d {
             for (sustained, f) in [(false, c.design), (true, c.design_long)] {
@@ -48,7 +57,7 @@ impl Shell {
                     * self.settings.concrete_factors.multipliers(sustained)[0];
                 let n_limit = rb * h / 2.;
                 let m_limit = n_limit * h / 4000.;
-                let (nxy, mxy) = (f.n[2], f.m[2]);
+                let (nxy, mxy) = (xy(f.n), xy(f.m));
                 if (nxy / n_limit).powi(2) + mxy.abs() / m_limit > 1. + 1e-9 {
                     return Some(ConcreteShearFailure {
                         id: c.id,

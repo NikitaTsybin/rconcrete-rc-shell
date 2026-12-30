@@ -105,6 +105,8 @@ impl Verification {
 
 impl Shell {
     /// Проверка совместного предела Nxy и Mxy без расчёта трещин.
+    /// Предполагает, что арматура параллельна X или Y. Для произвольных
+    /// рядов используйте GroupPlan::check_strength, который учитывает углы.
     pub fn check_concrete_shear(
         &self,
         d: &[Demand],

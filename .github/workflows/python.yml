@@ -1,0 +1,96 @@
+name: Python wheels
+on:
+  push:
+    branches: [main]
+    tags: ['v0.6.6']
+    paths:
+      - 'python/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/data/rotated_uls.json'
+      - '.github/workflows/python.yml'
+  pull_request:
+    paths:
+      - 'python/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'tests/data/rotated_uls.json'
+      - '.github/workflows/python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Сборка wheel из рабочего дерева
+        working-directory: python
+        run: |
+          python -m pip install "maturin>=1.12,<2"
+          python -m maturin build --release --locked --out dist -i python
+      - name: Установка и проверка на Python 3.10
+        shell: bash
+        run: |
+          python -m pip install --no-index --no-deps python/dist/*.whl
+          python -I -X utf8 python/tests/test_wheel.py
+          python -I -X utf8 python/src/rconcrete_rc_shell/demo.py
+          python -I -X utf8 -m rconcrete_rc_shell rotate 12589
+      - name: Проверка всех 100 КЭ через установленный модуль
+        if: runner.os == 'Linux'
+        run: python -I -X utf8 -m rconcrete_rc_shell rotate all --output rotation.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Проверка того же wheel на Python 3.13
+        shell: bash
+        run: |
+          python -m pip install --no-index --no-deps python/dist/*.whl
+          python -I -X utf8 python/tests/test_wheel.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: wheels
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.6.6'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - name: Публикация пакетов для тега
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          test "$(ls -1 *.whl | wc -l)" = 3
+          for wheel in *.whl; do
+            [[ "$wheel" == "rconcrete_rc_shell-${GITHUB_REF_NAME#v}-"* ]]
+          done
+          cp ../python/src/rconcrete_rc_shell/demo.py .
+          sed -e 's|(src/rconcrete_rc_shell/demo.py)|(demo.py)|g' -e "s|(\.\./|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/|g" ../python/README.md > README_PYTHON.md
+          sha256sum *.whl demo.py README_PYTHON.md > SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" *.whl demo.py README_PYTHON.md SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "rconcrete-rc-shell $GITHUB_REF_NAME" --notes-file ../python/RELEASE.md *.whl demo.py README_PYTHON.md SHA256SUMS
+          fi

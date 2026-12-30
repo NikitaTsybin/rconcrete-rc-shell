@@ -295,6 +295,39 @@ impl GroupPlan {
         Ok(result)
     }
 
+    // Полный сдвиг относится только к бетону в осях, в которых
+    // каждый стержень параллелен одной из двух координатных осей.
+    fn check_shear_in_bar_axes(&self, d: &[Demand]) -> Result<(), String> {
+        if self
+            .rows
+            .iter()
+            .all(|r| r.angle_deg == 0. || r.angle_deg == 90.)
+        {
+            if let Some(e) = self.shell.concrete_shear_failure(d) {
+                return Err(format!("Предел бетона при сдвиге. {e:?}"));
+            }
+            return Ok(());
+        }
+        let axis = self.rows[0].angle_deg;
+        if !self.rows.iter().all(|r| {
+            let delta = (r.angle_deg - axis).abs();
+            delta == 0. || (delta - 90.).abs() < 1e-12
+        }) {
+            // Общих осей нет. Вклад каждого ряда в Nxy и Mxy
+            // вычисляется в шести уравнениях равновесия.
+            return Ok(());
+        }
+        let angle = axis.rem_euclid(90.);
+        let (sin, cos) = (2. * angle).to_radians().sin_cos();
+        let shear = |[x, y, xy]: [f64; 3]| cos * xy - sin * (0.5 * x - 0.5 * y);
+        if let Some(e) = self.shell.concrete_shear_failure_by(d, shear) {
+            return Err(format!(
+                "Предел бетона при сдвиге в осях арматуры ({angle}°). {e:?}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Проверка готовых площадей и подбор используют одинаковые уравнения.
     pub fn check_strength(&self, demands: &[Demand], x: &[f64]) -> Result<(), String> {
         let c = Cases::new(self, demands)?;
@@ -574,9 +607,7 @@ impl Cases {
         let s = &plan.shell;
         let input = s.input(d)?;
         let raw = crate::combinations(&input)?;
-        if let Some(e) = s.concrete_shear_failure(d) {
-            return Err(format!("Предел бетона при сдвиге. {e:?}"));
-        }
+        plan.check_shear_in_bar_axes(d)?;
         for c in &raw {
             if let Some(e) = c.wall_errors.get(&0) {
                 return Err(format!("Сочетание {}. {e}", c.id));

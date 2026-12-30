@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rconcrete-rc-shell"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "Проверка и подбор арматуры плит и стен через ядро rconcrete-rc-shell"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+rconcrete-shell = "rconcrete_rc_shell.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/NikitaTsybin/rconcrete-rc-shell"
+
+[tool.maturin]
+module-name = "rconcrete_rc_shell._native"
+python-source = "src"
+locked = true
