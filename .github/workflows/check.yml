@@ -24,6 +24,8 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked --examples
+      - name: Проверка поворота сетки на 100 КЭ
+        run: cargo run --release --locked --example rotation_100
       - run: cargo build --release --locked --target wasm32-unknown-unknown
   references:
     runs-on: ubuntu-latest

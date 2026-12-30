@@ -1,91 +1,23 @@
-//! Поворот тензоров и всех рядов выполняем независимо от кода решателя.
-//! В сокращённых данных есть только h и пары расчётных усилий ПС1.
-//! Три напряжения в тс/м² и три момента в тс·м/м в порядке X, Y, XY.
-use rconcrete_rc_shell::{Demand, Forces, Settings, Shell};
-use std::collections::BTreeMap;
-type Data = BTreeMap<String, (f64, Vec<(u64, [f64; 6], [f64; 6])>)>;
-fn sample(id: u32) -> (f64, Vec<Demand>) {
-    let mut cases: Data = serde_json::from_str(include_str!("data/rotated_uls.json")).unwrap();
-    let (h, pairs) = cases.remove(&id.to_string()).unwrap();
-    let force = |v: [f64; 6]| {
-        let a = v.map(|x| x * 9.80665);
-        Forces {
-            n: [a[0], a[1], a[2]].map(|x| x * (h / 1000.)),
-            m: [a[3], a[4], a[5]],
-        }
-    };
-    (
-        h,
-        pairs
-            .into_iter()
-            .map(|(id, u, l)| Demand {
-                id,
-                design: force(u),
-                design_long: force(l),
-                normative: Forces::default(),
-                normative_long: Forces::default(),
-            })
-            .collect(),
-    )
-}
-use rconcrete_rc_shell::layered::oriented::{Face, GroupPlan, Layer};
-use std::f64::consts::PI;
-fn bg(h: f64) -> f64 {
-    if h > 1000. {
-        20.
-    } else {
-        16.
-    }
-}
-fn area(d: f64, step: f64) -> f64 {
-    PI * d * d / 4. * 10. / step
-}
-fn shell(h: f64) -> Shell {
-    Shell::plate(
-        h,
-        Settings {
-            concrete: 5,
-            steel: 0,
-            asbx: 56.,
-            astx: 72.,
-            asby: 88.,
-            asty: 44.,
-            diameter_mm: 32.,
-            minimum_percent: (area(bg(h), 250.) * 100.).floor() / (10. * h),
-            maximum_percent: Some(10.),
-            acrcl: 0.3,
-            acrcsh: 0.4,
-            ..Default::default()
-        },
-    )
-}
-fn plan(h: f64, ang: f64) -> GroupPlan {
-    let rows: Vec<_> = (0..4)
-        .map(|j| Layer {
-            id: j as u32 + 1,
-            group: Some(j as u32 + 1),
-            max_area_cm2: None,
-            face: if j % 2 == 0 {
-                Face::MinusZ
-            } else {
-                Face::PlusZ
-            },
-            angle_deg: ang + if j < 2 { 0. } else { 90. },
-            cover_mm: [56., 72., 88., 44.][j],
-            diameter_mm: bg(h),
-            area_cm2: area(bg(h), 250.),
-        })
-        .collect();
-    let mut p = GroupPlan::new(&shell(h), &rows).unwrap();
-    for (r, cover) in rows.iter().zip([122., 128., 158., 100.]) {
-        let dia = if r.face == Face::MinusZ { 32. } else { 28. };
-        p = p
-            .with_second_row(r.id, r.area_cm2 + area(dia, 125.), r.id + 4, cover, dia)
-            .unwrap();
-    }
-    p
-}
+#[path = "../examples/rotation_100/input.rs"]
+mod input;
+use input::{cases, plan, shell};
 use rconcrete_rc_shell::layered::{oriented::OrientedSection, Stage};
+
+#[test]
+fn rotation_dataset_is_complete() {
+    let c = cases();
+    assert_eq!(c.len(), 100);
+    assert!(c.windows(2).all(|p| p[0].id < p[1].id));
+    assert_eq!(c.iter().map(|x| x.loads.len()).sum::<usize>(), 1297);
+    for case in c {
+        assert!(!case.loads.is_empty());
+        for (angle, a) in [(0., case.areas_0), (45., case.areas_45)] {
+            let layout = plan(case.h_mm, angle).layout(&a).unwrap();
+            assert_eq!(layout.len(), case.rows);
+        }
+    }
+}
+
 fn turn_tensor(f: [f64; 3], theta: f64) -> [f64; 3] {
     let (s, c) = theta.to_radians().sin_cos();
     let [x, y, t] = f;
@@ -96,7 +28,8 @@ fn turn_tensor(f: [f64; 3], theta: f64) -> [f64; 3] {
     ]
 }
 fn check(id: u32, angles: &[f64]) {
-    let (h, orig) = sample(id);
+    let case = cases().into_iter().find(|c| c.id == id).unwrap();
+    let (h, orig) = (case.h_mm, case.demands());
     let mut base: Option<Vec<f64>> = None;
     for &theta in angles {
         let mut d = orig.clone();
