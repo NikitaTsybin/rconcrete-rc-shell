@@ -99,15 +99,19 @@ print(state["passed"], state["residual"], response["n"], response["m"])
 import rconcrete_rc_shell as rc
 
 shell = dict(thickness_mm=200, settings=dict(concrete=2, steel=0))
-action = dict(n=[0, 0, 0], m=[15, 10, 0])
-zero = dict(n=[0, 0, 0], m=[0, 0, 0])
-loads = [dict(id=1, design=action, design_long=zero,
-              normative=action, normative_long=zero)]
+
+def load(mx):
+    return dict(n=[0, 0, 0], m=[mx, 0.65 * mx, 0.15 * mx])
+
+loads = [dict(id=1, design=load(60), design_long=load(42),
+              normative=load(51), normative_long=load(36))]
 limits = [[dict(cover_mm=a, area_cm2=40, diameter_mm=14)]
           for a in [35, 45, 45, 35]]
 out = rc.design_rows(shell, loads, limits, method="combined")
 print(rc.check_rows(shell, loads, out["rows"], method="strip"))
 ```
+
+В этом учебном примере при запуске на Windows получены раскрытия около 0,215 и 0,332 мм для полосовой модели, 0,217 и 0,331 мм для слоистой. Первое число в каждой паре относится к продолжительному действию, второе к непродолжительному.
 
 Четыре списка идут в порядке X низ, X верх, Y низ, Y верх. При подборе задаются вместимости рядов, при проверке фактические площади. Параметр `background` при подборе принимает четыре значения, каждое равно `None` или словарю с `area_cm2` и `diameter_mm`.
 

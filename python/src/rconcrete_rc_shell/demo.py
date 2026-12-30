@@ -6,10 +6,12 @@ import rconcrete_rc_shell as rc
 def orthogonal_plate():
     """Обычная плита. Сравнение двух вариантов подбора по ПС1 и ПС2."""
     shell = dict(thickness_mm=200, settings=dict(concrete=2, steel=0))
-    action = dict(n=[0, 0, 0], m=[15, 10, 0])
-    zero = dict(n=[0, 0, 0], m=[0, 0, 0])
-    demands = [dict(id=1, design=action, design_long=zero,
-                    normative=action, normative_long=zero)]
+    # Сочетание для демонстрации. Моменты заданы в кН·м/м.
+    def load(mx):
+        return dict(n=[0, 0, 0], m=[mx, 0.65 * mx, 0.15 * mx])
+
+    demands = [dict(id=1, design=load(60), design_long=load(42),
+                    normative=load(51), normative_long=load(36))]
     # Вместимость каждого из четырёх рядов в см²/м. Порядок X−, X+, Y−, Y+.
     limits = [[dict(cover_mm=a, area_cm2=40, diameter_mm=14)]
               for a in [35, 45, 45, 35]]
