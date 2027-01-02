@@ -28,17 +28,31 @@ def _call(op, shell, **params):
     return json.loads(_native.calculate(payload))
 
 
-def design_groups(shell, layers, demands, second_rows=()):
+def design_groups(shell, layers, demands, second_rows=(), *, vertical_deg=90.):
     """Слоистый подбор по прочности. Площади следуют по возрастанию group_ids."""
-    return _call("groups", shell, layers=layers, demands=demands, second_rows=second_rows)
+    return _call("groups", shell, layers=layers, demands=demands, second_rows=second_rows, vertical_deg=vertical_deg)
 
 
-def check_groups(shell, layers, demands, areas, second_rows=()):
+def check_groups(shell, layers, demands, areas, second_rows=(), *, vertical_deg=90.):
     """Фиксированная раскладка ПС1. При отказе проверьте поле error."""
     if areas is None:
         raise ValueError("Для проверки укажите площади групп")
     return _call("groups", shell, layers=layers, demands=demands,
-                 areas=areas, second_rows=second_rows)
+                 areas=areas, second_rows=second_rows, vertical_deg=vertical_deg)
+
+
+def design_service(shell, layers, demands, second_rows=(), *, vertical_deg=90.):
+    """Подбор ПС1 и добор ПС2 для физических рядов, включая наклонные."""
+    return _call("groups", shell, layers=layers, demands=demands, service=True,
+                 second_rows=second_rows, vertical_deg=vertical_deg)
+
+
+def check_service(shell, layers, demands, areas, second_rows=(), *, vertical_deg=90.):
+    """Проверка ПС1 и ПС2 заданных площадей без добора."""
+    if areas is None:
+        raise ValueError("Для проверки укажите площади групп")
+    return _call("groups", shell, layers=layers, demands=demands, service=True,
+                 areas=areas, second_rows=second_rows, vertical_deg=vertical_deg)
 
 
 def strength(shell, layers, load, *, long=False):

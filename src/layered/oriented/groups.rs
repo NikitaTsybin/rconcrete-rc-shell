@@ -1,4 +1,41 @@
 //! Один параметр площади на произвольное число физических рядов.
+mod joint;
+mod service;
+mod sls_faces;
+mod sls_joint;
+use super::Seed;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+pub(super) enum Transport {
+    Cold,
+    Warm,
+    Analytic,
+    Deferred,
+    Joint,
+    JointJacobian,
+    StableJoint,
+}
+impl Transport {
+    pub(super) fn deferred(self) -> bool {
+        matches!(
+            self,
+            Self::Deferred | Self::Joint | Self::JointJacobian | Self::StableJoint
+        )
+    }
+}
+struct Bank {
+    analytic: bool,
+    rows: Vec<[Option<Seed>; 4]>,
+}
+
+pub use service::{GroupService, ServiceCheck, Supplement};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Proportional,
+    Both,
+    Independent,
+}
 use super::{Face, Layer, OrientedSection};
 use crate::{Combined, Demand, Group, Shell};
 use std::collections::BTreeMap;
@@ -29,6 +66,7 @@ impl Band {
     }
 }
 
+#[derive(Clone)]
 struct SecondRow {
     index: usize,
     limit: f64,
@@ -38,6 +76,10 @@ struct SecondRow {
 }
 
 pub struct GroupPlan {
+    // Angle of the analysis X axis in the supplied coordinate system.
+    basis: f64,
+    spacing_400: bool,
+    projected_wall_stiffness: bool,
     rows: Vec<Layer>,
     groups: Vec<AreaGroup>,
     index: Vec<Option<usize>>,
@@ -58,12 +100,27 @@ pub struct GroupDesign {
 
 impl GroupPlan {
     pub fn new(shell: &Shell, input: &[Layer]) -> Result<Self, String> {
+        Self::new_with_vertical(shell, input, 90.)
+    }
+    /// Physical upward direction in the input axes, measured in degrees from X.
+    /// A plate uses a stable material reference (the lowest physical row ID).
+    pub fn new_with_vertical(
+        shell: &Shell,
+        input: &[Layer],
+        vertical_deg: f64,
+    ) -> Result<Self, String> {
+        let vertical = super::angle(vertical_deg)?;
         let ready = Shell {
             second_order: true,
             ..*shell
         };
         let section = OrientedSection::new(&ready, input)?;
         let rows = section.layers;
+        let basis = if shell.wall.is_some() {
+            vertical - 90.
+        } else {
+            rows.iter().min_by_key(|r| r.id).unwrap().angle_deg
+        };
         let upper = shell.settings.area_limit(shell.thickness_mm);
         let lower = shell.settings.minimum_percent * shell.thickness_mm / 10.;
         let mut map = BTreeMap::new();
@@ -150,7 +207,7 @@ impl GroupPlan {
         let h = shell.thickness_mm;
         let cover = |face, angle| {
             rows.iter()
-                .filter(|r| r.face == face && r.angle_deg == angle)
+                .filter(|r| r.face == face && relative(r.angle_deg, basis) == angle)
                 .map(|r| r.cover_mm)
                 .reduce(f64::min)
                 .unwrap_or(h / 4.)
@@ -161,6 +218,9 @@ impl GroupPlan {
         s.asby = cover(Face::MinusZ, 90.);
         s.asty = cover(Face::PlusZ, 90.);
         Ok(Self {
+            basis,
+            spacing_400: true,
+            projected_wall_stiffness: false,
             rows,
             groups,
             index,
@@ -170,6 +230,14 @@ impl GroupPlan {
             upper,
             shell,
         })
+    }
+
+    /// Experimental steel contribution to second-order wall stiffness for
+    /// physically inclined bars, assuming pure vertical bending. Not required
+    /// for a change of input axes or for already amplified forces.
+    pub fn with_projected_wall_stiffness(mut self) -> Self {
+        self.projected_wall_stiffness = true;
+        self
     }
 
     /// Порядок переменных во всех векторах соответствует возрастанию номера группы.
@@ -217,6 +285,18 @@ impl GroupPlan {
         self.second.sort_by_key(|r| r.index);
         Ok(self)
     }
+    fn active_rows(&self, x: &[f64]) -> Vec<Option<usize>> {
+        let mut active = self.index.clone();
+        for b in &self.second {
+            if let Some(j) = self.index[b.index] {
+                if x[j] > b.limit {
+                    active[b.index] = None;
+                    active.push(Some(j));
+                }
+            }
+        }
+        active
+    }
     pub fn layout(&self, x: &[f64]) -> Result<Vec<Layer>, String> {
         if self.groups.len() != x.len() {
             return Err("Неверное число площадей групп".into());
@@ -259,6 +339,17 @@ impl GroupPlan {
         }
         Ok(r)
     }
+    /// ПС2 при заданных площадях групп после раскладки по физическим рядам.
+    /// Для стены передаются усилия с уже учтённым вторым порядком.
+    pub fn check_service(
+        &self,
+        full: crate::Forces,
+        sustained: crate::Forces,
+        x: &[f64],
+        rule: super::Spacing,
+    ) -> Result<crate::layered::Service<Layer>, String> {
+        OrientedSection::new(&self.shell, &self.layout(x)?)?.service(full, sustained, rule)
+    }
     /// Суммируем столбцы физических рядов при фиксированных деформациях.
     pub fn derivatives(
         &self,
@@ -276,15 +367,7 @@ impl GroupPlan {
         let mut result = vec![[0.; 6]; x.len()];
         // После заполнения первого ряда меняется только добавочный.
         // В точке перехода используем производную слева.
-        let mut active = self.index.clone();
-        for b in &self.second {
-            if let Some(j) = self.index[b.index] {
-                if x[j] > b.limit {
-                    active[b.index] = None;
-                    active.push(Some(j));
-                }
-            }
-        }
+        let active = self.active_rows(x);
         for (var, col) in active.iter().zip(section.derivatives(q, stage).bars) {
             if let Some(j) = var {
                 for (dest, v) in result[*j].iter_mut().zip(col) {
@@ -298,16 +381,6 @@ impl GroupPlan {
     // Полный сдвиг относится только к бетону в осях, в которых
     // каждый стержень параллелен одной из двух координатных осей.
     fn check_shear_in_bar_axes(&self, d: &[Demand]) -> Result<(), String> {
-        if self
-            .rows
-            .iter()
-            .all(|r| r.angle_deg == 0. || r.angle_deg == 90.)
-        {
-            if let Some(e) = self.shell.concrete_shear_failure(d) {
-                return Err(format!("Предел бетона при сдвиге. {e:?}"));
-            }
-            return Ok(());
-        }
         let axis = self.rows[0].angle_deg;
         if !self.rows.iter().all(|r| {
             let delta = (r.angle_deg - axis).abs();
@@ -333,19 +406,122 @@ impl GroupPlan {
         let c = Cases::new(self, demands)?;
         c.check(self, x)
     }
+    /// Экспериментальный режим по умолчанию. Совместное изменение площадей
+    /// с аналитической касательной на поздних шагах пробного решения ПС1.
     pub fn design_strength(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.design_strength_stable(demands)
+    }
+    /// G + J. При ошибке совместного поиска с J повторяем обычный G.
+    pub fn design_strength_joint_jacobian(
+        &self,
+        demands: &[Demand],
+    ) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::JointJacobian)
+            .or_else(|_| {
+                pr::bump(pr::DesignRetry);
+                self.design_strength_joint(demands)
+            })
+    }
+    /// G+J with repeated search directions handled before the nonlinear check.
+    /// The physical acceptance check is always cold and uses the exact layout.
+    pub fn design_strength_stable(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::StableJoint)
+            .or_else(|_| {
+                pr::bump(pr::DesignRetry);
+                self.design_strength_joint_jacobian(demands)
+            })
+    }
+    fn analysis_rows(&self, x: &[f64]) -> Result<Vec<Layer>, String> {
+        let mut rows = self.layout(x)?;
+        for r in &mut rows {
+            r.angle_deg = relative(r.angle_deg, self.basis);
+        }
+        Ok(rows)
+    }
+    /// Experimental ULS trials. Final verification always starts cold.
+    pub fn design_strength_warm(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::Warm)
+            .or_else(|_| {
+                pr::bump(pr::WarmRetry);
+                self.by_start(demands, Start::Independent)
+            })
+    }
+    pub fn design_strength_predictor(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::Analytic)
+            .or_else(|_| {
+                pr::bump(pr::WarmRetry);
+                self.by_start(demands, Start::Independent)
+            })
+    }
+    /// Trial-only ray classification; the returned design always passes the original check.
+    pub fn design_strength_deferred(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::Deferred)
+            .or_else(|_| {
+                pr::bump(pr::DesignRetry);
+                self.by_start(demands, Start::Independent)
+            })
+    }
+    /// Experimental coupled minimization. A failed final check restores D.
+    pub fn design_strength_joint(&self, demands: &[Demand]) -> Result<GroupDesign, String> {
+        self.run_start(demands, Start::Independent, Transport::Joint)
+            .or_else(|_| {
+                pr::bump(pr::DesignRetry);
+                self.design_strength_deferred(demands)
+            })
+    }
+    pub fn by_start(&self, demands: &[Demand], method: Start) -> Result<GroupDesign, String> {
+        self.run_start(demands, method, Transport::Cold)
+    }
+
+    fn run_start(
+        &self,
+        demands: &[Demand],
+        method: Start,
+        transport: Transport,
+    ) -> Result<GroupDesign, String> {
         let cases = Cases::new(self, demands)?;
+        // Scoped to one optimization. Keys follow the raw combination order
+        // and four fixed slots (full, long, reversed full, reversed long).
+        let coupled = matches!(
+            transport,
+            Transport::Joint | Transport::JointJacobian | Transport::StableJoint
+        );
+        let cuts = std::cell::RefCell::new(Vec::new());
+        let building = std::cell::Cell::new(coupled);
+        let deferred = transport.deferred();
+        // Retain the joint optimizer and its cuts. Transfer only successful
+        // equilibria across trial layouts of this same case and load branch.
+        // Cases::check still verifies the final result with no seed bank.
+        let analytic = matches!(transport, Transport::Analytic | Transport::StableJoint);
+        let mut seeds = (analytic || matches!(transport, Transport::Warm)).then(|| Bank {
+            analytic,
+            rows: (0..cases.raw.len()).map(|_| Default::default()).collect(),
+        });
         let mut trials = 0;
         // Первыми проверяем недавние отказы. Состав сочетаний не меняется.
         let mut first = 0;
         let mut memo = std::collections::HashMap::new();
         let mut test = |x: &[f64]| {
             trials += 1;
+            pr::bump(pr::Trials);
             let key = x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             if let Some(ok) = memo.get(&key) {
+                pr::bump(pr::Hit);
                 return *ok;
             }
-            let ok = cases.check_first(self, x, &mut first).is_ok();
+            let ok = cases
+                .check_first(
+                    self,
+                    x,
+                    &mut first,
+                    seeds.as_mut(),
+                    transport,
+                    building.get().then_some(&cuts),
+                )
+                .is_ok();
+            if !ok {
+                pr::bump(pr::Rejected);
+            }
             if memo.len() < 1024 {
                 memo.insert(key, ok);
             }
@@ -357,33 +533,72 @@ impl GroupPlan {
             if self.groups.is_empty() {
                 cases.check(self, &best)?;
             }
-            let mut found = false;
-            // Увеличиваем все переменные. При общем пределе направления
-            // учитываем, сколько физических рядов прибавит каждое изменение.
-            for f in [0.025, 0.05, 0.1, 0.2, 0.4, 0.65, 0.85, 1.] {
-                let x = self.grow(&lo, f);
-                if test(&x) {
-                    best = x;
-                    found = true;
-                    break;
+
+            let prop = |test: &mut dyn FnMut(&[f64]) -> bool| {
+                [0.025, 0.05, 0.1, 0.2, 0.4, 0.65, 0.85, 1.]
+                    .into_iter()
+                    .map(|f| self.grow(&lo, f))
+                    .find(|x| test(x))
+            };
+            let x = if method == Start::Independent {
+                self.independent_start(
+                    &lo,
+                    &cases,
+                    &mut test,
+                    matches!(transport, Transport::StableJoint),
+                )
+                .or_else(|| prop(&mut test))
+            } else {
+                prop(&mut test)
+            };
+            let compare = x.is_some() && method == Start::Both;
+            best = match x {
+                Some(x) => x,
+                None if method != Start::Independent => self
+                    .independent_start(
+                        &lo,
+                        &cases,
+                        &mut test,
+                        matches!(transport, Transport::StableJoint),
+                    )
+                    .ok_or("Нет допустимого старта ПС1")?,
+                None => return Err("Нет допустимого старта ПС1".into()),
+            };
+            if coupled {
+                self.joint(
+                    &mut best,
+                    &cuts,
+                    &building,
+                    &mut test,
+                    matches!(transport, Transport::StableJoint)
+                        || (cases.wall.is_some() && matches!(transport, Transport::JointJacobian)),
+                );
+            } else {
+                self.refine(&mut best, &mut test);
+            }
+            if compare {
+                if let Some(mut other) = self.independent_start(
+                    &lo,
+                    &cases,
+                    &mut test,
+                    matches!(transport, Transport::StableJoint),
+                ) {
+                    self.refine(&mut other, &mut test);
+                    let cost = |a: &[f64]| {
+                        self.groups
+                            .iter()
+                            .zip(a)
+                            .map(|(g, q)| g.layer_ids.len() as f64 * q)
+                            .sum::<f64>()
+                    };
+                    if cost(&other) < cost(&best) {
+                        best = other;
+                    }
                 }
             }
-            if !found {
-                if let Some(start) = self.independent_start(&lo, &cases, &mut test) {
-                    best = start;
-                    found = true;
-                }
-            }
-            if !found {
-                let msg = cases
-                    .check(self, &self.grow(&lo, 1.))
-                    .err()
-                    .unwrap_or_default();
-                return Err(format!(
-                    "Не найдена допустимая раскладка по группам. Последняя проба. {msg}"
-                ));
-            }
-            self.refine(&mut best, &mut test);
+        }
+        if deferred {
+            pr::bump(pr::FinalCold);
         }
         cases.check(self, &best)?;
         let layers = self.layout(&best)?;
@@ -409,13 +624,16 @@ impl GroupPlan {
         lo: &[f64],
         cases: &Cases,
         test: &mut impl FnMut(&[f64]) -> bool,
+        stable: bool,
     ) -> Option<Vec<f64>> {
+        pr::bump(pr::Independent);
+        let _independent = pr::span(pr::IndependentNs);
         if self.groups.len() < 2 {
             return None;
         }
         let mut a = lo.to_vec();
         for _ in 0..24 {
-            let rows = self.layout(&a).ok()?;
+            let rows = self.analysis_rows(&a).ok()?;
             let sh = Shell {
                 second_order: true,
                 ..self.shell
@@ -423,13 +641,7 @@ impl GroupPlan {
             let sec = OrientedSection::new(&sh, &rows).ok()?;
             let corrected;
             let states = if let Some(g) = &cases.wall {
-                let iy = rows
-                    .iter()
-                    .filter(|r| r.angle_deg == 90.)
-                    .map(|r| {
-                        1e-4 * r.area_cm2 * ((sh.thickness_mm / 2. - r.cover_mm) / 1000.).powi(2)
-                    })
-                    .sum();
+                let iy = wall_inertia(&rows, sh.thickness_mm);
                 corrected = crate::wall::fixed_rows(g, &cases.raw, iy).ok()?.0;
                 &corrected
             } else {
@@ -443,16 +655,12 @@ impl GroupPlan {
                     .enumerate()
                 {
                     let Some(load) = load else { continue };
-                    let mut goal = sec.core.target(load).ok()?;
+                    let core = &sec.core;
+                    let goal = core.target(load).ok()?;
                     if goal == [0.; 6] {
                         continue;
                     }
-                    let core = if let Some(frame) = &sec.frame {
-                        goal = frame.local(goal);
-                        &frame.section
-                    } else {
-                        &sec.core
-                    };
+                    pr::bump(pr::Predict);
                     let stage = if k % 2 == 1 {
                         super::Stage::Sustained
                     } else {
@@ -493,6 +701,15 @@ impl GroupPlan {
                     .enumerate()
                     .map(|(i, x)| (x * 1.12).min(self.groups[i].max_cm2))
                     .collect();
+            }
+            // Only the elastic proposal is normalized, before applying
+            // band limits. Preserve supplied minima and monotone growth.
+            if stable {
+                for ((v, g), &old) in next.iter_mut().zip(&self.groups).zip(&a) {
+                    if *v > old {
+                        *v = ((*v * 1e8).round() / 1e8).clamp(old, g.max_cm2);
+                    }
+                }
             }
             for b in &self.bands {
                 let start = b.sum(&a);
@@ -541,20 +758,26 @@ impl GroupPlan {
     }
 
     fn refine(&self, x: &mut Vec<f64>, test: &mut impl FnMut(&[f64]) -> bool) {
+        pr::bump(pr::Refine);
+        let _refine = pr::span(pr::RefineNs);
         // Каждый пробный вектор сразу раскрывается во все физические ряды.
         // Уточняем только до подтверждённой стороны границы ПС1.
         let reduce = |a: &mut Vec<f64>, test: &mut dyn FnMut(&[f64]) -> bool| {
+            pr::bump(pr::Reduce);
+            let _reduce = pr::span(pr::ReduceNs);
             for (j, g) in self.groups.iter().enumerate() {
                 let (mut l, mut r) = (g.min_cm2, a[j]);
                 if l == r {
                     continue;
                 }
                 a[j] = l;
+                pr::bump(pr::ReduceTrials);
                 if test(a) {
                     continue;
                 }
                 while r - l > 0.001 {
                     a[j] = (l + r) * 0.5;
+                    pr::bump(pr::ReduceTrials);
                     if test(a) {
                         r = a[j];
                     } else {
@@ -583,7 +806,9 @@ impl GroupPlan {
                     a[j] = (a[j]
                         + 0.98 * drop * gi.layer_ids.len() as f64 / gj.layer_ids.len() as f64)
                         .min(gj.max_cm2);
+                    pr::bump(pr::ExchangeTrials);
                     if test(&a) {
+                        pr::bump(pr::ExchangeHit);
                         *x = a;
                         changed = true;
                         break;
@@ -598,14 +823,63 @@ impl GroupPlan {
     }
 }
 
+fn relative(a: f64, b: f64) -> f64 {
+    let t = (a - b).rem_euclid(180.);
+    // Remove round-off from subtracting jointly rotated input angles.
+    if (t - 90.).abs() < 1e-12 {
+        90.
+    } else if t.min(180. - t) < 1e-12 {
+        0.
+    } else {
+        t
+    }
+}
+// The steel contribution to vertical bending stiffness contains one
+// projection for strain and another for the vertical force component.
+fn wall_weight(row: &Layer) -> f64 {
+    super::direction(row.angle_deg)[1].powi(2)
+}
+fn wall_inertia(rows: &[Layer], h: f64) -> f64 {
+    rows.iter()
+        .map(|r| 1e-4 * r.area_cm2 * ((h * 0.5 - r.cover_mm) / 1000.).powi(2) * wall_weight(r))
+        .sum()
+}
+fn transform(mut f: crate::Forces, angle: f64) -> crate::Forces {
+    let (s, c) = angle.to_radians().sin_cos();
+    let (u, v, w) = (c * c, s * s, c * s);
+    for a in [&mut f.n, &mut f.m] {
+        let [x, y, t] = *a;
+        *a = [
+            u * x + v * y + 2. * w * t,
+            v * x + u * y - 2. * w * t,
+            (u - v) * t - w * (x - y),
+        ];
+    }
+    f
+}
 struct Cases {
     raw: Vec<Combined>,
     wall: Option<Group>,
 }
 impl Cases {
     fn new(plan: &GroupPlan, d: &[Demand]) -> Result<Self, String> {
+        pr::bump(pr::Prepare);
+        let _prepare = pr::span(pr::PrepareNs);
         let s = &plan.shell;
-        let input = s.input(d)?;
+        // One change of coordinates per batch for every arrangement.
+        // The wall correction uses the physical vertical as local Y.
+        let mut local = d.to_vec();
+        for row in &mut local {
+            for f in [
+                &mut row.design,
+                &mut row.design_long,
+                &mut row.normative,
+                &mut row.normative_long,
+            ] {
+                *f = transform(*f, plan.basis);
+            }
+        }
+        let input = s.input(&local)?;
         let raw = crate::combinations(&input)?;
         plan.check_shear_in_bar_axes(d)?;
         for c in &raw {
@@ -614,14 +888,13 @@ impl Cases {
             }
         }
         let wall = if s.wall.is_some() && !s.second_order {
-            if plan
-                .rows
-                .iter()
-                .any(|r| r.angle_deg != 0. && r.angle_deg != 90.)
+            if !plan.projected_wall_stiffness
+                && plan
+                    .rows
+                    .iter()
+                    .any(|r| !matches!(relative(r.angle_deg, plan.basis), 0. | 90.))
             {
-                return Err(
-                    "Для наклонных рядов стены передайте усилия с учётом второго порядка".into(),
-                );
+                return Err("Для наклонных рядов стены передайте усилия с учётом второго порядка или явно включите экспериментальную проекцию жёсткости".into());
             }
             Some(input.groups[0].clone())
         } else {
@@ -630,25 +903,40 @@ impl Cases {
         Ok(Self { raw, wall })
     }
     fn check(&self, plan: &GroupPlan, x: &[f64]) -> Result<(), String> {
-        self.check_first(plan, x, &mut 0)
+        self.check_first(plan, x, &mut 0, None, Transport::Cold, None)
     }
-    fn check_first(&self, plan: &GroupPlan, x: &[f64], first: &mut usize) -> Result<(), String> {
-        let rows = plan.layout(x)?;
+    fn check_first(
+        &self,
+        plan: &GroupPlan,
+        x: &[f64],
+        first: &mut usize,
+        mut seeds: Option<&mut Bank>,
+        transport: Transport,
+        cuts: Option<&std::cell::RefCell<Vec<joint::Cut>>>,
+    ) -> Result<(), String> {
+        pr::bump(pr::Check);
+        let _check = pr::span(pr::CheckNs);
+        let rows = plan.analysis_rows(x)?;
         let shell = Shell {
             second_order: true,
             ..plan.shell
         };
-        let section = OrientedSection::new(&shell, &rows)?;
+        let raw_section = OrientedSection::new(&shell, &rows)?;
+        let shared;
+        let section = if seeds.as_ref().is_some_and(|s| s.analytic) {
+            shared = Some(Rc::new(raw_section));
+            shared.as_deref().unwrap()
+        } else {
+            shared = None;
+            &raw_section
+        };
         let corrected;
+        let mut wall = None;
         let cases = if let Some(g) = &self.wall {
-            let iy = rows
-                .iter()
-                .filter(|r| r.angle_deg == 90.)
-                .map(|r| {
-                    1e-4 * r.area_cm2 * ((shell.thickness_mm / 2. - r.cover_mm) / 1000.).powi(2)
-                })
-                .sum();
-            corrected = crate::wall::fixed_rows(g, &self.raw, iy)?.0;
+            let iy = wall_inertia(&rows, shell.thickness_mm);
+            let (loads, eff) = crate::wall::fixed_rows(g, &self.raw, iy)?;
+            corrected = loads;
+            wall = Some((iy, eff));
             &corrected
         } else {
             &self.raw
@@ -665,16 +953,112 @@ impl Cases {
                 if load.n == [0.; 3] && load.m == [0.; 3] {
                     continue;
                 }
-                let sol = section.strength(load, k % 2 == 1).map_err(|e| {
+                if transport.deferred() && pr::audit_enabled() {
+                    eprintln!("candidate={x:?} combination={} branch={k}", c.id);
+                }
+                let previous = seeds.as_ref().and_then(|v| v.rows[idx][k].as_ref());
+                let mut ray = None;
+                let result = section.trial_strength(
+                    load,
+                    k % 2 == 1,
+                    previous,
+                    transport,
+                    cuts.map(|_| &mut ray),
+                );
+                if let Some(buffer) = cuts {
+                    // On the plastic plateau the full-load solver can find a state
+                    // beyond the strain limit or reach the ray limit first. Build
+                    // the search plane at the same boundary in both cases. This
+                    // never changes the verdict of the trial or the cold check.
+                    if ray.is_none()
+                        && matches!(transport, Transport::StableJoint)
+                        && crate::layered::MODE.get() == crate::layered::Displacement::Scalar
+                        && result.as_ref().is_ok_and(|sol| {
+                            !sol.passed()
+                                && (0..section.core.rows.len())
+                                    .any(|i| section.core.strain_at(i, sol.q).abs() > 25.)
+                        })
+                    {
+                        let stage = if k % 2 == 1 {
+                            crate::layered::Stage::Sustained
+                        } else {
+                            crate::layered::Stage::Design
+                        };
+                        if let Some(crate::layered::StrengthReport::Exhausted(limit)) =
+                            section.core.trial_report(section.core.target(load)?, stage)
+                        {
+                            ray = Some(limit);
+                        }
+                    }
+                    let failure = if let Some(limit) = ray {
+                        Some((limit.exceeded.q, Some((limit.lambda, limit.admissible.q))))
+                    } else {
+                        result
+                            .as_ref()
+                            .ok()
+                            .filter(|v| !v.passed())
+                            .map(|s| (s.q, None))
+                    };
+                    if let Some((q, point)) = failure {
+                        let long = k % 2 == 1;
+                        let mut slope = 0.;
+                        if let Some((iy, effects)) = &wall {
+                            if let Some(w) = effects.iter().find(|e| {
+                                e.combination == c.id
+                                    && e.reverse == (k >= 2)
+                                    && e.long_term == long
+                            }) {
+                                let ref_d = 140000000. * (shell.thickness_mm / 1000.).powi(3) / 12.;
+                                let factor = (ref_d - w.d_kn_m2) / (ref_d - 140000000. * iy);
+                                slope = -w.my_kn_m_per_m * (w.eta - 1.) * factor / w.d_kn_m2;
+                            }
+                        }
+                        let wall_derivative = (slope != 0.).then(|| {
+                            let mut vertical = crate::Forces::default();
+                            vertical.m[1] = slope;
+                            (rows.as_slice(), vertical)
+                        });
+                        if let Some(cut) =
+                            plan.failure_plane(x, section, load, long, q, point, wall_derivative)
+                        {
+                            pr::bump(pr::Plane);
+                            buffer.borrow_mut().push(cut);
+                        }
+                    }
+                }
+                let sol = result.map_err(|e| {
                     *first = idx;
                     format!("Сочетание {}. {e}", c.id)
                 })?;
-                if !sol.passed() {
+                if sol.passed() {
+                    if let Some(v) = seeds.as_mut() {
+                        v.rows[idx][k] = Some(Seed {
+                            q: sol.q,
+                            base: shared.clone(),
+                            jacobian: Default::default(),
+                        });
+                    }
+                } else {
                     *first = idx;
-                    return Err(format!("Сочетание {}. Превышены деформации", c.id));
+                    let material = match (sol.compression_exceeded, sol.steel_exceeded) {
+                        (true, true) => "бетона и арматуры",
+                        (true, false) => "бетона",
+                        _ => "арматуры",
+                    };
+                    let action = if k % 2 == 1 {
+                        "длительное"
+                    } else {
+                        "полное"
+                    };
+                    return Err(format!(
+                        "Сочетание {}, {action} воздействие. Превышены деформации {material}",
+                        c.id
+                    ));
                 }
             }
         }
         Ok(())
     }
 }
+
+use crate::layered::profile as pr;

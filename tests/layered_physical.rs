@@ -34,10 +34,12 @@ fn force(n: f64) -> Load {
 }
 #[test]
 fn displaced_tensor_and_levels() {
+    // Scalar removes only the X bars from the X stress. Neither orthogonal
+    // family displaces the concrete contribution to in-plane shear.
     let s = model(true);
     let r = s.resultants([-0.1, -0.1, 0.02, 0., 0., 0.], Stage::Design);
-    check(r.n[0], -2.4 * (200. - 4.4) - 20. * 2.2, 1e-8);
-    check(r.n[2], 0.24 * (200. - 4.4), 1e-8);
+    check(r.n[0], -2.4 * (200. - 2.2) - 20. * 2.2, 1e-8);
+    check(r.n[2], 0.24 * 200., 1e-8);
     check(r.m[0], 0., 1e-10);
     let q = [-0.1, -0.1, 0., 0.05, 0., 0.];
     let g = s.resultants(q, Stage::Design);
@@ -45,7 +47,7 @@ fn displaced_tensor_and_levels() {
     let z2 = 2. * (0.5 * 76. * 76. + 0.6 * 55. * 55.);
     check(
         g.m[0],
-        -(24. * 200_f64.powi(3) / 12. + (200. - 2. * 24.) * z2) * 0.05 / 100000.,
+        -(24. * 200_f64.powi(3) / 12. + (200. - 24.) * z2) * 0.05 / 100000.,
         1e-7,
     );
     assert!((avg.m[0] - g.m[0]).abs() > 0.01);
@@ -57,7 +59,7 @@ fn displaced_tensor_and_levels() {
 #[test]
 fn axial_crack() {
     let s = model(true);
-    let ncr = 1.1 * (200. - 4.4) + 20. * 2.2;
+    let ncr = 1.1 * (200. - 2.2) + 20. * 2.2;
     let v = s.service(force(ncr * 0.999), force(-50.)).unwrap();
     assert!(v.crack_full.is_none() && v.crack_sustained.is_none());
     assert_eq!(v.short_mm, 0.);

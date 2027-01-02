@@ -240,6 +240,8 @@ pub(super) fn fixed_rows(
     raw: &[Combined],
     iy_m4: f64,
 ) -> Result<(Vec<Combined>, Vec<WallEffect>), String> {
+    pr::bump(pr::Wall);
+    let _wall = pr::span(pr::WallNs);
     fixed_ds(g, raw, KS_ES * iy_m4)
 }
 
@@ -253,3 +255,5 @@ fn fixed_ds(
     s.update(ds, |e| effects.push(e))?;
     Ok((s.combined, effects))
 }
+
+use crate::layered::profile as pr;

@@ -34,6 +34,12 @@ fn demand(p: f64, m: f64, pl: f64, ml: f64) -> Demand {
 
 #[test]
 fn smaller_same_sign_moment_governs_in_both_models_and_on_both_faces() {
+    for mode in [layered::Displacement::Full, layered::Displacement::Scalar] {
+        layered::displacement(mode);
+        check_moment_limit(mode);
+    }
+}
+fn check_moment_limit(mode: layered::Displacement) {
     let mut w = wall();
     w.second_order = true;
     let p = 4958.5131;
@@ -57,7 +63,12 @@ fn smaller_same_sign_moment_governs_in_both_models_and_on_both_faces() {
         let layered::StrengthReport::Exhausted(limit) = fail.report else {
             panic!("Ожидался предел на луче")
         };
-        assert!((limit.lambda - 0.67719672).abs() < 1e-6);
+        let expected = if mode == layered::Displacement::Full {
+            0.67719672
+        } else {
+            0.67841135
+        };
+        assert!((limit.lambda - expected).abs() < 1e-6);
         assert!(
             matches!(limit.governing, layered::Governing::Concrete{face,..} if face as f64 == -sign)
         );

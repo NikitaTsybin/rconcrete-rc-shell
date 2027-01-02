@@ -1,9 +1,15 @@
-//! Ряды произвольных направлений и группы подбора, только механика ПС1.
+//! Ряды произвольных направлений и группы подбора, ПС1 и экспериментальная проверка ПС2.
 //! Ось задаётся в общей системе оболочки, ширина для площади нормальна к стержням.
 mod groups;
+mod predictor;
+use predictor::Seed;
+mod normal;
 use super::{Derivatives, Load, Row, Section, Shell, Solution, Stage, State};
 use crate::{ndm, Duration};
-pub use groups::{AreaGroup, GroupDesign, GroupPlan};
+pub use groups::{
+    AreaGroup, GroupDesign, GroupPlan, GroupService, ServiceCheck, Start, Supplement,
+};
+pub use normal::{Direction, NormalEnvelope, NormalSearch, NormalWidth};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +48,7 @@ fn angle(deg: f64) -> Result<f64, String> {
         return Err("Угол должен быть конечным".into());
     }
     let a = deg.rem_euclid(180.);
-    Ok(if a == 180. { 0. } else { a })
+    Ok(if a == 0. || a == 180. { 0. } else { a })
 }
 fn direction(deg: f64) -> [f64; 3] {
     if deg == 0. {
@@ -60,10 +66,11 @@ fn direction(deg: f64) -> [f64; 3] {
 pub struct OrientedSection {
     core: Section,
     layers: Vec<Layer>,
-    frame: Option<Frame>,
 }
 impl OrientedSection {
     pub fn new(shell: &Shell, input: &[Layer]) -> Result<Self, String> {
+        pr::bump(pr::Build);
+        let _build = pr::span(pr::BuildNs);
         shell.validate_wall_mode()?;
         if shell.wall.is_some() && !shell.second_order {
             return Err("Для стены сначала учтите второй порядок и установите second_order".into());
@@ -123,17 +130,7 @@ impl OrientedSection {
         if occupied >= h {
             return Err("Площадь стержней исчерпывает сечение".into());
         }
-        // Старый старт оставляем для ориентаций 0/90. На общий случай он не переносится.
-        if rows.iter().all(|r| r.group < 4) {
-            vectors.clear();
-        }
-        let frame = if vectors.is_empty() {
-            None
-        } else {
-            Frame::orthogonal(h, shell.settings, &rows, &layers)
-        };
         Ok(Self {
-            frame,
             core: Section {
                 h,
                 settings: shell.settings,
@@ -189,6 +186,19 @@ impl OrientedSection {
         self.core.derivatives(q, stage)
     }
     pub fn strength(&self, load: Load, long: bool) -> Result<Solution, String> {
+        self.trial_strength(load, long, None, groups::Transport::Cold, None)
+    }
+
+    fn trial_strength(
+        &self,
+        load: Load,
+        long: bool,
+        previous: Option<&Seed>,
+        transport: groups::Transport,
+        failed_ray: Option<&mut Option<super::RayLimit>>,
+    ) -> Result<Solution, String> {
+        pr::bump(pr::Strength);
+        let _strength = pr::span(pr::StrengthNs);
         let target = self.core.target(load)?;
         let stage = if long {
             Stage::Sustained
@@ -196,66 +206,100 @@ impl OrientedSection {
             Stage::Design
         };
         let m = self.core.material(stage);
-        // У двух семейств матрица упругой арматуры имеет ранг не выше четырёх.
-        // В собственных осях сетки доступен старт по двум парам N, M.
-        // Полученные деформации — только старт. Все шесть уравнений и
-        // предельные деформации проверяем в исходных координатах оболочки.
-        let candidate = if let Some(frame) = &self.frame {
-            let local = frame.local(target);
-            frame
-                .section
-                .solve(local, stage, None)
-                .and_then(|v| self.core.newton(target, m, frame.global(v.q)))
-        } else {
-            None
-        };
-        let sol = match candidate {
-            Some(v) => v,
-            None => match self.core.strength_report(load, long) {
-                Ok(super::StrengthReport::Equilibrium(s)) => s,
-                Ok(super::StrengthReport::Exhausted(limit)) => {
-                    return Err(format!(
-                        "ПС1 ({}): {limit}",
-                        if long {
-                            "длительная"
+        if let Some(seed) = previous {
+            pr::bump(pr::WarmTry);
+            let _warm = pr::span(pr::WarmNs);
+            let (q, initial, predicted) = seed.start(&self.core, target, stage);
+            match self.core.warm_trial(target, stage, q, initial) {
+                Some(v)
+                    if v.passed()
+                        && !self.core.rows.iter().enumerate().any(|(i, _)| {
+                            (self.core.strain_at(i, v.q).abs() - 25.).abs() < 1e-3
+                        }) =>
+                {
+                    pr::bump(pr::WarmAccepted);
+                    if predicted {
+                        pr::bump(pr::PredictedAccepted);
+                    }
+                    return Ok(v);
+                }
+                Some(_) => pr::bump(pr::WarmExceeded),
+                None => pr::bump(pr::WarmStalled),
+            }
+        }
+
+        let sol = match if transport.deferred() {
+            pr::bump(pr::TrialFast);
+            if let Some(v) = self.core.primary_trial(
+                target,
+                stage,
+                None,
+                matches!(
+                    transport,
+                    groups::Transport::JointJacobian | groups::Transport::StableJoint
+                ),
+            ) {
+                Ok(super::StrengthReport::Equilibrium(v))
+            } else {
+                match self.core.trial_report(target, stage) {
+                    Some(result) => {
+                        // Only an unambiguous limit away from the boundary can
+                        // skip the reference path. Always recheck a recovered
+                        // equilibrium so that competing branches cannot make
+                        // an unresolved candidate look admissible.
+                        let skip = matches!(&result,super::StrengthReport::Exhausted(l) if l.upper_lambda<1.-1e-4);
+                        let audit = pr::audit_enabled();
+                        if skip && !audit {
+                            Ok(result)
                         } else {
-                            "полная"
-                        }
-                    ))
-                }
-                Err(error) => {
-                    // Быстрый старт в осях сетки мог остановиться до прохода
-                    // по лучу. При неопределённом исходе повторяем полный
-                    // поиск по лучу в этих осях. Проверка всегда исходная.
-                    let recovered = self.frame.as_ref().and_then(|frame| {
-                        let [nx, ny, nxy, mx, my, mxy] = frame.local([
-                            load.n[0], load.n[1], load.n[2], load.m[0], load.m[1], load.m[2],
-                        ]);
-                        let local_load = Load {
-                            n: [nx, ny, nxy],
-                            m: [mx, my, mxy],
-                        };
-                        match frame.section.strength_report(local_load, long).ok()? {
-                            super::StrengthReport::Equilibrium(s) => {
-                                self.core.newton(target, m, frame.global(s.q))
+                            let full = self.core.strength_report(load, long);
+                            if audit {
+                                let accepted = matches!(&result,super::StrengthReport::Equilibrium(s) if s.passed());
+                                let baseline = matches!(&full,Ok(super::StrengthReport::Equilibrium(s)) if s.passed());
+                                if accepted != baseline {
+                                    eprintln!("trial={result:?} full={full:?} load={load:?} long={long} skip={skip}");
+                                }
                             }
-                            _ => None,
+                            if skip {
+                                Ok(result)
+                            } else {
+                                pr::bump(pr::Guarded);
+                                full
+                            }
                         }
-                    });
-                    recovered
-                        .or_else(|| {
-                            // Переход на диагональные оси меняет старт и поиск длины
-                            // шага. При подтверждённом пределе по лучу сюда не попадаем.
-                            let frame = Frame::diagonal(self);
-                            let local = frame.local(target);
-                            frame
-                                .section
-                                .solve(local, stage, None)
-                                .and_then(|v| self.core.newton(target, m, frame.global(v.q)))
-                        })
-                        .ok_or(error)?
+                    }
+                    None => {
+                        pr::bump(pr::TrialFallback);
+                        self.core.strength_report(load, long)
+                    }
                 }
-            },
+            }
+        } else {
+            self.core.strength_report(load, long)
+        } {
+            Ok(super::StrengthReport::Equilibrium(s)) => s,
+            Ok(super::StrengthReport::Exhausted(limit)) => {
+                if let Some(slot) = failed_ray {
+                    *slot = Some(limit);
+                    return Err("Предел ПС1 на пробной раскладке".into());
+                }
+                return Err(format!(
+                    "ПС1 ({}): {limit}",
+                    if long {
+                        "длительная"
+                    } else {
+                        "полная"
+                    }
+                ));
+            }
+            Err(error) => {
+                let frame = Frame::diagonal(self);
+                frame
+                    .section
+                    .solve(frame.local(target), stage, None)
+                    .and_then(|v| self.core.newton(target, m, frame.global(v.q)))
+                    .ok_or(error)?
+            }
         };
         // Рядом с предельной деформацией арматуры малая ошибка усилий может
         // поменять знак запаса. Уточняем с теми же диаграммами и пределами.
@@ -365,26 +409,15 @@ impl OrientedSection {
 
 impl Section {
     pub(super) fn vector(&self, i: usize) -> [f64; 3] {
-        if self.vectors.is_empty() {
-            if self.rows[i].axis() == 0 {
-                [1., 0., 0.]
-            } else {
-                [0., 1., 0.]
-            }
-        } else {
-            self.vectors[i]
-        }
+        self.vectors[i]
     }
     pub(super) fn strain_at(&self, i: usize, q: State) -> f64 {
         let r = &self.rows[i];
-        if self.vectors.is_empty() {
-            return r.strain(q);
-        }
         let p = self.vectors[i];
         (0..3).map(|j| p[j] * (q[j] + r.t * q[j + 3])).sum()
     }
     pub(super) fn bar_delta(&self, i: usize, q: State, m: super::Material) -> [f64; 3] {
-        let mut delta = super::kernel::stress_at(q, self.rows[i].t, m).map(|s| -s);
+        let mut delta = super::subtract(q, self.rows[i].t, self.vector(i), m).map(|x| -x);
         let stress = (200. * self.strain_at(i, q)).clamp(-m.rsc, m.rs);
         let p = self.vector(i);
         for j in 0..3 {
@@ -396,14 +429,27 @@ impl Section {
 
 // Матрицы преобразования для усилий и деформаций различаются:
 // в векторе деформаций стоит инженерный сдвиг γ = 2 εxy.
-struct Frame {
+pub(super) struct Frame {
     section: Section,
     cos2: f64,
     sin2: f64,
 }
 impl Frame {
-    fn diagonal(original: &OrientedSection) -> Self {
-        let axis = original.layers[0].angle_deg - 45.;
+    // Только повторный старт. Проверка приёмки остаётся в исходных осях.
+    pub(super) fn cracked_seed(&self, goal: super::Forces) -> Option<State> {
+        self.section
+            .solve(self.local(goal), Stage::Cracked, None)
+            .map(|s| self.global(s.q))
+    }
+
+    pub(super) fn diagonal(original: &OrientedSection) -> Self {
+        let axis = original
+            .layers
+            .iter()
+            .min_by_key(|r| r.id)
+            .unwrap()
+            .angle_deg
+            - 45.;
         let (sin2, cos2) = (2. * axis).to_radians().sin_cos();
         let mut rows = original.core.rows.clone();
         let vectors = rows
@@ -435,38 +481,6 @@ impl Frame {
         }
     }
 
-    fn orthogonal(
-        h: f64,
-        settings: super::Settings,
-        rows: &[Row],
-        layers: &[Layer],
-    ) -> Option<Self> {
-        let axis = layers[0].angle_deg;
-        let mut rows = rows.to_vec();
-        for (r, bar) in rows.iter_mut().zip(layers) {
-            let diff = (bar.angle_deg - axis).abs();
-            let j = if diff == 0. {
-                0
-            } else if (diff - 90.).abs() < 1e-12 {
-                2
-            } else {
-                return None;
-            };
-            r.group = j + usize::from(bar.face == Face::PlusZ);
-        }
-        let (sin2, cos2) = (2. * axis).to_radians().sin_cos();
-        Some(Self {
-            section: Section {
-                h,
-                settings,
-                rows,
-                within_area_limits: false,
-                vectors: Vec::new(),
-            },
-            cos2,
-            sin2,
-        })
-    }
     fn local(&self, mut f: super::Forces) -> super::Forces {
         for a in f.as_chunks_mut::<3>().0 {
             let (mean, d, t) = ((a[0] + a[1]) * 0.5, (a[0] - a[1]) * 0.5, a[2]);
@@ -488,3 +502,46 @@ impl Frame {
         q
     }
 }
+
+/// Экспериментальные способы расчёта расстояния между трещинами.
+/// Оба учитывают только растянутые ряды на рассматриваемой грани.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spacing {
+    /// Только то же физическое направление.
+    Parallel,
+    /// Проекции площадей и A/d на ось каждого ряда с весом cos²(Δα).
+    Projected,
+}
+impl Spacing {
+    pub(super) fn weight(self, p: [f64; 3], r: [f64; 3]) -> f64 {
+        // p и r представляют диады единичных векторов. Совпадение
+        // проверяем по компонентам, чтобы не терять малую разность углов.
+        if (0..3).all(|k| (p[k] - r[k]).abs() <= 1e-14) {
+            return 1.;
+        }
+        if self == Self::Parallel {
+            return 0.;
+        }
+        let dot = p[0] * r[0] + p[1] * r[1] + 2. * p[2] * r[2];
+        if dot <= 1e-15 {
+            0.
+        } else {
+            dot.min(1.)
+        }
+    }
+}
+impl OrientedSection {
+    /// ПС2 для одной пары нормативных воздействий S и SL.
+    /// Возвращает раскрытия вдоль физических рядов, не ширину по нормали к трещине.
+    pub fn service(
+        &self,
+        full: Load,
+        sustained: Load,
+        rule: Spacing,
+    ) -> Result<super::Service<Layer>, String> {
+        self.core
+            .service_for(full, sustained, rule, &self.layers, Some(self))
+    }
+}
+
+use crate::layered::profile as pr;

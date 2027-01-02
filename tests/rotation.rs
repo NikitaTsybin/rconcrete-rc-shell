@@ -88,12 +88,18 @@ fn check(id: u32, angles: &[f64]) {
         }
         if id == 9917 {
             assert!(p.check_strength(&d, &[12.566370614359174; 4]).is_err());
-            let bad = [121.31; 4];
+            let uniform = [121.31; 4];
             let load = d.iter().find(|f| f.id == 68960).unwrap().design;
-            let sec = OrientedSection::new(&shell(h), &p.layout(&bad).unwrap()).unwrap();
+            let sec = OrientedSection::new(&shell(h), &p.layout(&uniform).unwrap()).unwrap();
+            use rconcrete_rc_shell::layered::{displacement, Displacement};
+            displacement(Displacement::Full);
             let sol = sec.strength(load, false).unwrap();
             assert!(sol.compression_exceeded && !sol.passed());
-            assert!(p.check_strength(&d, &bad).is_err());
+            assert!(p.check_strength(&d, &uniform).is_err());
+            displacement(Displacement::Scalar);
+            let sol = sec.strength(load, false).unwrap();
+            assert!(sol.passed());
+            p.check_strength(&d, &uniform).unwrap();
         }
         let answer = p.design_strength(&d).unwrap();
         let a = answer.areas.values().copied().collect::<Vec<_>>();

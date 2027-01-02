@@ -187,7 +187,7 @@ impl Search<'_> {
                 let t = (1. - 2. * n.cover_mm / s.h) * if j.is_multiple_of(2) { -1. } else { 1. };
                 let bar = Row { t, ..*r };
                 let m = s.material(st);
-                let mut df = kernel::stress_at(c.q, t, m).map(|x| -x);
+                let mut df = crate::layered::subtract(c.q, t, s.vector(idx), m).map(|x| -x);
                 df[bar.axis()] += bar.stress(c.q, m);
                 b = from_fn(|u| 0.1 * df[u % 3] * if u < 3 { 1. } else { -s.h * t / 2000. });
             }
@@ -383,7 +383,7 @@ impl Search<'_> {
             // В первом проходе повтор нужен, когда уточняем границу
             // единственного состояния из недопустимой точки.
             let recover = retry || (outside && cases.len() == 1);
-            let Some(ok) = self.trial_cases(b, &mut next, recover) else {
+            let Some(ok) = self.trial_cases(b, &mut next, recover, true) else {
                 radius *= 0.5;
                 if radius < 1e-4 {
                     break;
@@ -417,13 +417,26 @@ impl Search<'_> {
         feasible
     }
 
-    fn trial_cases(&self, a: Areas, cases: &mut [Case], recover: bool) -> Option<bool> {
+    fn trial_cases(
+        &self,
+        a: Areas,
+        cases: &mut [Case],
+        recover: bool,
+        refine: bool,
+    ) -> Option<bool> {
         let sec = self.section(a).ok()?;
         let mut ok = true;
         for c in cases {
             let loads = self.corrected(c.i, a).ok()?;
             let goal = sec.target(loads[c.k].0).ok()?;
-            let sol = sec.joint_equilibrium(goal, sec.material(stage(c.k)), c.q, recover)?;
+            let m = sec.material(stage(c.k));
+            // В резервном перераспределении Scalar один сорванный тёплый
+            // старт меняет радиус поиска и всю историю возврата по РСУ.
+            // Один холодный старт для того же состояния и исходного допуска.
+            let cold_retry = refine
+                && self.demands.len() > 1
+                && crate::layered::MODE.get() == crate::layered::Displacement::Scalar;
+            let sol = sec.joint_equilibrium(goal, m, c.q, recover, cold_retry)?;
             c.q = sol.q;
             ok &= sol.passed();
         }
@@ -498,7 +511,7 @@ impl Search<'_> {
                 }
                 if !end {
                     let mut next = cases.clone();
-                    if let Some(ok) = self.trial_cases(b, &mut next, false) {
+                    if let Some(ok) = self.trial_cases(b, &mut next, false, false) {
                         if ok && sum(b) < sum(best) {
                             best = b;
                         }

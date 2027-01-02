@@ -150,6 +150,14 @@ fn piece([a, x, y]: [f64; 3], [da, vx, vy]: [f64; 3], m: Material) -> [Mat; 3] {
 }
 impl Section {
     pub fn derivatives(&self, q: State, stage: Stage) -> Derivatives {
+        self.derivatives_impl::<true>(q, stage)
+    }
+
+    // Same analytical stiffness in the internal moment convention of solver::iterate.
+    pub(super) fn predictor_matrix(&self, q: State, stage: Stage) -> [[f64; 6]; 6] {
+        self.derivatives_impl::<false>(q, stage).state
+    }
+    fn derivatives_impl<const EXTERNAL: bool>(&self, q: State, stage: Stage) -> Derivatives {
         let m = self.material(stage);
         let mut state = [[0.; 6]; 6];
         let mut bars = Vec::new();
@@ -187,6 +195,7 @@ impl Section {
             let mut k = piece(pos(bar.t), [0.; 3], m);
             let e = 200. * self.strain_at(i, q);
             let p = self.vector(i);
+            super::project_matrix(&mut k[0], p, q, bar.t, m);
             if e > -m.rsc && e < m.rs {
                 for u in 0..3 {
                     for v in 0..3 {
@@ -195,14 +204,18 @@ impl Section {
                 }
             }
             add(bar.t, 0., -0.1 * bar.area, k);
-            let df = self.bar_delta(i, q, m);
-            bars.push(std::array::from_fn(|i| {
-                0.1 * df[i % 3] * if i < 3 { 1. } else { bar.t * sign }
-            }));
+            if EXTERNAL {
+                let df = self.bar_delta(i, q, m);
+                bars.push(std::array::from_fn(|i| {
+                    0.1 * df[i % 3] * if i < 3 { 1. } else { bar.t * sign }
+                }));
+            }
         }
-        for r in &mut state[3..] {
-            for v in r {
-                *v *= sign;
+        if EXTERNAL {
+            for r in &mut state[3..] {
+                for v in r {
+                    *v *= sign;
+                }
             }
         }
         Derivatives { state, bars }

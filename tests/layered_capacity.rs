@@ -23,6 +23,12 @@ fn bar(cover_mm: f64, area_cm2: f64) -> BarRow {
 
 #[test]
 fn concrete_limit_precedes_nonconvergence() {
+    for mode in [Displacement::Full, Displacement::Scalar] {
+        displacement(mode);
+        concrete_limit(mode);
+    }
+}
+fn concrete_limit(mode: Displacement) {
     let c: Value =
         serde_json::from_str(include_str!("../audit_solver/section_3100002.json")).unwrap();
     let shell = Shell::plate(
@@ -43,8 +49,22 @@ fn concrete_limit_precedes_nonconvergence() {
     ] {
         let load: Load = serde_json::from_value(c[key].clone()).unwrap();
         let long = stage == Stage::Sustained;
-        let StrengthReport::Exhausted(limit) = section.strength_report(load, long).unwrap() else {
+        let report = section.strength_report(load, long).unwrap();
+        if mode == Displacement::Scalar && long {
+            let StrengthReport::Equilibrium(s) = report else {
+                panic!()
+            };
+            assert!(s.compression_exceeded && s.steel_exceeded && !s.passed());
+            validate(&section, stage, load, 1., &s);
+            continue;
+        }
+        let StrengthReport::Exhausted(limit) = report else {
             panic!()
+        };
+        let (expected, angle) = if mode == Displacement::Scalar {
+            (0.9925342045, 55.2999016)
+        } else {
+            (expected, angle)
         };
         assert!((limit.lambda - expected).abs() < 1e-7);
         assert!(limit.utilization() > 1. && limit.upper_lambda <= 1.);
@@ -66,7 +86,7 @@ fn concrete_limit_precedes_nonconvergence() {
             m: load.m.map(|x| x * 0.992),
         };
         let s = section.strength(reduced, long).unwrap();
-        assert!(s.compression_exceeded);
+        assert_eq!(s.compression_exceeded, 0.992 > limit.lambda);
         validate(&section, stage, reduced, 1., &s);
     }
 }

@@ -53,6 +53,49 @@ class WheelTest(unittest.TestCase):
             mode="layered" if m=="layered" else "strip"
             self.assertTrue(rc.check_rows(SHELL,demands,design["rows"],method=mode)["passed"])
 
+    def test_service_examples(self):
+        from rconcrete_rc_shell.service_demo import plate, wall
+        for make in (plate, wall):
+            data = make()
+            result = rc.design_service(**data)
+            self.assertTrue(result["passed"])
+            self.assertTrue(result["service"]["passed"])
+            self.assertEqual(result["strength_areas"], rc.design_groups(**data)["areas"])
+            self.assertTrue(all(b >= a for a, b in zip(result["strength_areas"], result["areas"])))
+            check = rc.check_service(**data, areas=result["areas"])
+            self.assertTrue(check["passed"], check)
+            self.assertEqual(check["layers"], result["layers"])
+            self.assertAlmostEqual(sum(row["area_cm2"] for row in check["layers"]), result["total_cm2"])
+            for width in ("long_mm", "short_mm"):
+                self.assertAlmostEqual(result["service"][width], check["service"][width], places=7)
+            if make is wall:
+                self.assertEqual(result["group_ids"], [1, 2])
+                self.assertAlmostEqual(2 * sum(result["areas"]), result["total_cm2"])
+            else:
+                self.assertEqual(result["group_ids"], [1, 2, 3, 4])
+                self.assertTrue(any(x["id"] == 7 for x in result["layers"]))
+                self.assertGreater(result["service"]["long_mm"], 0)
+                for row in result["layers"]:
+                    if row["id"] in (5, 6):
+                        self.assertEqual(row["area_cm2"], 3.0)
+
+    def test_service_rejects_missing_loads(self):
+        from rconcrete_rc_shell.service_demo import plate
+        for field in ("normative", "normative_long"):
+            data = plate()
+            del data["demands"][0][field]
+            with self.assertRaises(ValueError):
+                rc.design_service(**data)
+        with self.assertRaises(ValueError):
+            rc.check_service(**plate(), areas=None)
+
+    def test_service_rejects_underreinforcement(self):
+        from rconcrete_rc_shell.service_demo import plate
+        report = rc.check_service(**plate(), areas=[3., 3., 3., 3.])
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["strength_passed"])
+        self.assertTrue(report["strength_error"])
+
     def test_invalid_input(self):
         with self.assertRaises(ValueError):
             rc.design_groups(SHELL,LAYERS,[])

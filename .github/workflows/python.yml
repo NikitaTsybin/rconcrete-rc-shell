@@ -2,7 +2,7 @@ name: Python wheels
 on:
   push:
     branches: [main]
-    tags: ['v0.6.6']
+    tags: ['v0.6.7']
     paths:
       - 'python/**'
       - 'src/**'
@@ -46,6 +46,8 @@ jobs:
           python -m pip install --no-index --no-deps python/dist/*.whl
           python -I -X utf8 python/tests/test_wheel.py
           python -I -X utf8 python/src/rconcrete_rc_shell/demo.py
+          python -I -X utf8 -m rconcrete_rc_shell.service_demo --export sample
+          python -I -X utf8 -m rconcrete_rc_shell check-service sample/plate_check.json
           python -I -X utf8 -m rconcrete_rc_shell rotate 12589
       - name: Проверка всех 100 КЭ через установленный модуль
         if: runner.os == 'Linux'
@@ -66,7 +68,7 @@ jobs:
 
   publish:
     needs: wheels
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.6.6'
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.6.7'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -86,11 +88,11 @@ jobs:
           for wheel in *.whl; do
             [[ "$wheel" == "rconcrete_rc_shell-${GITHUB_REF_NAME#v}-"* ]]
           done
-          cp ../python/src/rconcrete_rc_shell/demo.py .
-          sed -e 's|(src/rconcrete_rc_shell/demo.py)|(demo.py)|g' -e "s|(\.\./|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/|g" ../python/README.md > README_PYTHON.md
-          sha256sum *.whl demo.py README_PYTHON.md > SHA256SUMS
+          cp ../python/src/rconcrete_rc_shell/{demo,service_demo}.py .
+          sed -e "s|(src/rconcrete_rc_shell/|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/python/src/rconcrete_rc_shell/|g" -e "s|(\.\./|($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/|g" ../python/README.md > README_PYTHON.md
+          sha256sum *.whl demo.py service_demo.py README_PYTHON.md > SHA256SUMS
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" *.whl demo.py README_PYTHON.md SHA256SUMS
+            gh release upload "$GITHUB_REF_NAME" *.whl demo.py service_demo.py README_PYTHON.md SHA256SUMS
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "rconcrete-rc-shell $GITHUB_REF_NAME" --notes-file ../python/RELEASE.md *.whl demo.py README_PYTHON.md SHA256SUMS
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "rconcrete-rc-shell $GITHUB_REF_NAME" --notes-file ../python/RELEASE.md *.whl demo.py service_demo.py README_PYTHON.md SHA256SUMS
           fi

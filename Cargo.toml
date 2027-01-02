@@ -1,6 +1,6 @@
 [package]
 name = "rconcrete-rc-shell"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2021"
 license = "MIT"
 description = "Библиотека на Rust для подбора и проверки продольной арматуры железобетонных плит и стен по прочности и трещиностойкости. Методы Вуда и Капра–Мори, нелинейная деформационная модель и многорядное армирование."
@@ -13,3 +13,6 @@ web-time = "1"
 
 [dev-dependencies]
 serde_json = "1"
+
+[features]
+profile = []

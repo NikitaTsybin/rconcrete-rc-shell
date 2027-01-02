@@ -1,19 +1,23 @@
-## Расчётное ядро
+## Что изменилось в 0.6.7
 
-Исправлен N-09 для наклонных рядов. Проверка бетона по совместному действию Nxy и Mxy выполняется в осях ортогональной сетки. Для нескольких неперпендикулярных направлений используется полное слоистое равновесие.
+Слоистый групповой подбор теперь учитывает ПС1 и ПС2 для рядов с произвольными направлениями. В Python появились `design_service` и `check_service`. Для прежних задач по прочности сохранены `design_groups` и `check_groups`.
 
-## Пакет для аудиторов
+- При поиске максимума раскрытия проверяются обе грани и нормали к трещинам. Итоговый шаг сетки 0,1°. В отчёте указаны определяющие сочетания, грани и углы.
+- Если растянутая проекция отсутствует, принято расстояние между трещинами 400 мм. Использование этого допущения видно по `used_400`.
+- При изменении площадей уточнение перенесённого состояния использует до 20 поправок Ньютона с аналитической касательной в обеих стадиях. Итоговую раскладку проверяет основной решатель.
+- При резервном перераспределении четырёх ортогональных групп в Scalar для нескольких РСУ добавлена повторная попытка из независимого начального состояния, если предыдущая проба не дала равновесия. Допуски проверки сохранены.
+- Для слоистого расчёта изменён учёт вытесненного бетона. Вычитается вклад бетона по оси каждого ряда на его физической площади. Также изменился оптимизатор групп. Площади и число фактически занятых рядов могут отличаться от 0.6.6. Обновлены контрольные результаты 100 КЭ, исходные усилия сохранены.
 
-Скачайте один wheel под свою платформу и файл [demo.py](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/download/v0.6.6/demo.py). Метка cp310-abi3 соответствует обычному CPython от версии 3.10. В пакет входят примеры подбора и проверки по 100 КЭ. Сборка Rust на компьютере аудитора не нужна.
+ПС2 по нормали для произвольных направлений — исследовательская модель. Перед применением изучите [постановку и ограничения](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.7/ANGLE_LAYERS.md).
 
-Пример для Windows x64
+## Python
+
+Скачайте wheel для своей платформы и установите в обычный CPython 3.10+ с GIL. Для Windows x64 в каталоге загрузки выполните
 
 ```powershell
-python -m pip install --no-index --no-deps .\rconcrete_rc_shell-0.6.6-cp310-abi3-win_amd64.whl
-python demo.py
-python -m rconcrete_rc_shell rotate 12589
+python -m pip install --no-index --no-deps .\rconcrete_rc_shell-0.6.7-cp310-abi3-win_amd64.whl
+python -m rconcrete_rc_shell.service_demo --export input
+python -m rconcrete_rc_shell rotate 9917
 ```
 
-[Инструкция Python](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.6/python/README.md) · [Примеры на Rust](https://github.com/NikitaTsybin/rconcrete-rc-shell/tree/v0.6.6/examples/rotation_100) · [Расчёт наклонных рядов](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.6/ANGLE_LAYERS.md)
-
-ПС2 для рядов произвольных направлений пока отсутствует. Python и Rust используют одно расчётное ядро.
+[Подробная инструкция](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.7/python/README.md) · [Плита и стена с проверкой трещин](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/download/v0.6.7/service_demo.py) · [Другие примеры](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/download/v0.6.7/demo.py). Оба скрипта входят в wheel.

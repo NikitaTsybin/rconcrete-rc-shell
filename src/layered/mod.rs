@@ -2,7 +2,7 @@
 pub use crate::{BarRow, Demand, Forces as Load, RowLayout, Settings, Shell};
 use crate::{CrackPath, CONCRETE, STEEL};
 mod capacity;
-pub use capacity::{Governing, RayLimit, StrengthReport};
+pub use capacity::{ray_predictor, Governing, RayLimit, RayPredictor, StrengthReport};
 mod design;
 pub(crate) use design::design_above;
 mod jacobian;
@@ -183,8 +183,17 @@ impl Section {
         Ok(Self {
             h,
             settings,
+            vectors: rows
+                .iter()
+                .map(|r| {
+                    if r.axis() == 0 {
+                        [1., 0., 0.]
+                    } else {
+                        [0., 1., 0.]
+                    }
+                })
+                .collect(),
             rows,
-            vectors: Vec::new(),
             within_area_limits: within,
         })
     }
@@ -222,6 +231,7 @@ impl Section {
     }
     // Во внутренней системе последние три компоненты нормированы на h/2.
     fn response(&self, q: State, m: Material) -> Forces {
+        pr::bump(pr::Responses);
         let mut r = kernel::gross(q, self.h, m);
         for x in &mut r[3..] {
             *x *= 2000. / self.h;
@@ -262,3 +272,85 @@ impl Section {
         })
     }
 }
+
+/// Модель вытеснения бетона. По умолчанию Scalar. Другие варианты служат для сравнения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Displacement {
+    Full,
+    /// Subtract only the stress in the bar direction over its physical area.
+    Axial,
+    None,
+    /// Вычитаем одноосную работу бетона в направлении стержня.
+    Scalar,
+    // Subtract plane stress and restore uniaxial concrete across the bar.
+    Transverse,
+}
+thread_local! { static MODE: std::cell::Cell<Displacement>=const {std::cell::Cell::new(Displacement::Scalar)}; }
+/// Устанавливает режим только в текущем потоке до следующей смены.
+/// Пакетный расчёт в новых потоках использует Scalar.
+pub fn displacement(mode: Displacement) {
+    MODE.set(mode);
+}
+fn removed(v: [f64; 3], p: [f64; 3]) -> [f64; 3] {
+    match MODE.get() {
+        Displacement::Scalar | Displacement::Transverse => unreachable!("strain required"),
+        Displacement::Full => v,
+        Displacement::None => [0.; 3],
+        Displacement::Axial => {
+            let s = p[0] * v[0] + p[1] * v[1] + 2. * p[2] * v[2];
+            p.map(|x| x * s)
+        }
+    }
+}
+// p is work conjugate to engineering shear. Strains in q are per mille.
+fn local_axis(p: [f64; 3], mode: Displacement) -> [f64; 3] {
+    if mode == Displacement::Transverse {
+        [p[1], p[0], -p[2]]
+    } else {
+        p
+    }
+}
+fn epsilon(q: State, t: f64, p: [f64; 3]) -> f64 {
+    (0..3).map(|k| p[k] * (q[k] + t * q[k + 3])).sum::<f64>() * 0.001
+}
+fn subtract(q: State, t: f64, p: [f64; 3], m: Material) -> [f64; 3] {
+    let mode = MODE.get();
+    match mode {
+        Displacement::None => [0.; 3],
+        Displacement::Scalar | Displacement::Transverse => {
+            let a = local_axis(p, mode);
+            let b = concrete(epsilon(q, t, a), m, 1.);
+            if mode == Displacement::Scalar {
+                a.map(|u| b * u)
+            } else {
+                let s = kernel::stress_at(q, t, m);
+                std::array::from_fn(|i| s[i] - a[i] * b)
+            }
+        }
+        _ => removed(kernel::stress_at(q, t, m), p),
+    }
+}
+fn project_matrix(k: &mut [[f64; 3]; 3], p: [f64; 3], q: State, t: f64, m: Material) {
+    let mode = MODE.get();
+    if matches!(mode, Displacement::Scalar | Displacement::Transverse) {
+        let a = local_axis(p, mode);
+        let b = kernel::line(epsilon(q, t, a), m, 1.).0;
+        for i in 0..3 {
+            for j in 0..3 {
+                let u = b * a[i] * a[j];
+                k[i][j] = if mode == Displacement::Scalar {
+                    u
+                } else {
+                    k[i][j] - u
+                };
+            }
+        }
+        return;
+    }
+    let [x, y, z] = k;
+    for ((a, b), c) in x.iter_mut().zip(y).zip(z) {
+        [*a, *b, *c] = removed([*a, *b, *c], p);
+    }
+}
+use crate::layered::profile as pr;
+pub mod profile;

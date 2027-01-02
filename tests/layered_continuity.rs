@@ -51,17 +51,25 @@ fn check(
     limits: RowLayout,
     bg: Option<Background>,
     inputs: &[(u64, [f64; 6], [f64; 6])],
-    cap: f64,
+    [full_cap, scalar_cap]: [f64; 2],
     max_change: f64,
 ) {
-    let solve = |delta| solve(shell, limits.clone(), bg, inputs, cap, delta);
-    let a = solve(0.);
-    for delta in [-1e-10, 1e-10] {
-        let b = solve(delta);
-        assert!(
-            (0..4).all(|j| (a[j] - b[j]).abs() < max_change),
-            "{delta}: {a:?} -> {b:?}"
-        );
+    // Расход по разным моделям может отличаться. Допуск на изменение
+    // площади при возмущении My одинаков для Full и Scalar.
+    for (mode, bound) in [
+        (Displacement::Full, full_cap),
+        (Displacement::Scalar, scalar_cap),
+    ] {
+        displacement(mode);
+        let solve = |delta| solve(shell, limits.clone(), bg, inputs, bound, delta);
+        let a = solve(0.);
+        for delta in [-1e-10, 1e-10] {
+            let b = solve(delta);
+            assert!(
+                (0..4).all(|j| (a[j] - b[j]).abs() < max_change),
+                "{mode:?} {delta}: {a:?} -> {b:?}"
+            );
+        }
     }
 }
 
@@ -121,7 +129,7 @@ fn competing_compressed_wall_loads() {
                 [-595.21, -222.82, 546.29, -0.03488, -1.6542, 0.51905],
             ),
         ],
-        27.4,
+        [27.4, 27.4],
         1e-4,
     )
 }
@@ -185,7 +193,7 @@ fn rejected_plate_trial_does_not_destabilize_redistribution() {
                 long,
             ),
         ],
-        96.6,
+        [96.6, 96.6],
         1e-4,
     )
 }
@@ -199,7 +207,7 @@ fn wall_before_first_accepted_seed() {
     [67688,[-325.37,-189.13,587.67,-0.01912,0.23545,0.48922],[-293.81,-167.65,521.04,-0.04432,0.13006,0.47511]],
     [67690,[-336.34,-186.34,578.71,0.49781,1.8465,0.41406],[-303.63,-165.16,513.24,0.42158,1.5853,0.40784]]
     ]"#).unwrap();
-    check(shell, limits, None, &pairs, 46.1, 1e-4)
+    check(shell, limits, None, &pairs, [46.1, 46.1], 1e-4)
 }
 
 #[test]
@@ -208,7 +216,7 @@ fn single_plate_case_near_strain_boundary() {
     let pairs = serde_json::from_str::<[(u64,[f64;6],[f64;6]);1]>(r#"[
     [118171,[96.214,160.53,133.41,-81.399,-18.575,17.693],[85.609,145.55,118.75,-72.015,-15.905,15.363]]
     ]"#).unwrap();
-    check(shell, limits, Some(bg), &pairs, 130.3, 1e-3)
+    check(shell, limits, Some(bg), &pairs, [130.3, 131.0], 1e-3)
 }
 
 #[test]
@@ -217,7 +225,7 @@ fn stalled_joint_trial_near_convergence() {
     let pairs = serde_json::from_str::<[(u64,[f64;6],[f64;6]);1]>(r#"[
     [105205,[107.56,277.16,188.25,-13.805,30.539,-4.823],[95.65,249.87,167.75,-12.399,27.396,-4.4297]]
     ]"#).unwrap();
-    check(shell, limits, Some(bg), &pairs, 189.4, 1e-3)
+    check(shell, limits, Some(bg), &pairs, [189.4, 190.0], 1e-3)
 }
 
 #[test]
@@ -227,11 +235,17 @@ fn return_past_three_trials_rejected_by_second_combination() {
     [24061,[3.0914,211.91,76.874,-42.317,-79.449,25.182],[4.7361,185.95,70.873,-33.09,-71.242,21.474]],
     [24064,[6.251,205.38,79.2,-40.028,-79.71,24.366],[4.7361,185.95,70.873,-33.09,-71.242,21.474]]
     ]"#).unwrap();
-    check(shell, limits, Some(bg), &pairs, 93.7, 1e-4)
+    check(shell, limits, Some(bg), &pairs, [93.7, 94.4], 1e-4)
 }
 
 #[test]
 fn small_step_from_outside_keeps_searching_for_a_feasible_point() {
+    for (mode, cap) in [(Displacement::Full, 134.10), (Displacement::Scalar, 135.5)] {
+        displacement(mode);
+        small_step(cap);
+    }
+}
+fn small_step(cap: f64) {
     let (shell, mut limits, mut bg) = plate();
     let pairs = serde_json::from_str::<[(u64,[f64;6],[f64;6]);1]>(r#"[
     [96756,[100.69,122.18,158.77,-72.492,6.4723,6.2979],[89.635,111.33,141.52,-64.352,6.3975,5.2234]]
@@ -251,7 +265,7 @@ fn small_step_from_outside_keeps_searching_for_a_feasible_point() {
     let mut hi = [f64::NEG_INFINITY; 5];
     for (limits, bg) in [first, (limits, bg)] {
         for delta in [0., -1e-10, 1e-10, -2e-10, 2e-10, -5e-10, 5e-10] {
-            let a = solve(shell, limits.clone(), Some(bg), &pairs, 134.10, delta);
+            let a = solve(shell, limits.clone(), Some(bg), &pairs, cap, delta);
             for (j, value) in a.into_iter().chain([a.iter().sum::<f64>()]).enumerate() {
                 lo[j] = lo[j].min(value);
                 hi[j] = hi[j].max(value);

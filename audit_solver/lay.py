@@ -6,7 +6,8 @@ def fib(n):
     ed=np.linspace(-1,1,n+1);c=(ed[1:]+ed[:-1])/2;d=1/n
     return (c[:,None]+d*gx).ravel(),np.tile(gw,n)*d   # t in[-1,1], sum w=2
 class Lay:
-    def __init__(s,c,nf=24):
+    def __init__(s,c,nf=24,*,full=False):
+        s.full=full  # Full for the historical 3100002 study, Scalar since 0.6.7
         s.C=ndm.Case(c);s.h=c['h'];s.c=c;s.t,s.w=fib(nf)
         s.zt=s.C.z*2/s.h;s.A=s.C.A;s.ax=np.where(s.C.isx,0,1)
         s.EA=1000*s.h*s.C.M['full'].eb
@@ -24,11 +25,23 @@ class Lay:
         return S,D
     def resp(s,m,q,tan=False,tw=None):
         t,w=tw or (s.t,s.w);W=w*s.h/2*1000
-        r=s.stress(m,q,t,tan);rs=s.stress(m,q,s.zt,tan);S,B=(r[0],rs[0]) if tan else (r,rs)
-        er=q[s.ax]+s.zt*q[s.ax+3];i=np.arange(len(er));dl=-B.copy();dl[i,s.ax]+=m.ss(er)
+        r=s.stress(m,q,t,tan);S=r[0] if tan else r
+        er=q[s.ax]+s.zt*q[s.ax+3];i=np.arange(len(er))
+        if s.full:
+            rs=s.stress(m,q,s.zt,tan)
+            dl=-(rs[0] if tan else rs)
+            dl[i,s.ax]+=m.ss(er)
+        else:
+            dl=np.zeros((len(er),3))
+            dl[i,s.ax]=m.ss(er)-m.sb(er)
         F=np.concatenate([(W[:,None]*S).sum(0)+(s.A[:,None]*dl).sum(0),(W[:,None]*t[:,None]*S).sum(0)+((s.A*s.zt)[:,None]*dl).sum(0)])
         if not tan:return F
-        DD=-rs[1].copy();DD[i,s.ax,s.ax]+=m.es_t(er);J=np.zeros((6,6))
+        if s.full:
+            DD=-rs[1];DD[i,s.ax,s.ax]+=m.es_t(er)
+        else:
+            DD=np.zeros((len(er),3,3))
+            DD[i,s.ax,s.ax]=m.es_t(er)-m.eb_t(er)
+        J=np.zeros((6,6))
         for D,W_,t_ in((r[1],W,t),(DD,s.A,s.zt)):
             for a in(0,1):
                 for b in(0,1):J[3*a:3*a+3,3*b:3*b+3]+=np.einsum('i,ijk->jk',W_*t_**(a+b),D)

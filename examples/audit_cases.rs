@@ -18,6 +18,9 @@ fn sol(s: &layered::Solution) -> Value {
 }
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or("strip".into());
+    if mode == "lay-full" {
+        layered::displacement(layered::Displacement::Full);
+    }
     let path = match std::env::args().nth(2).as_deref() {
         Some("fixed") => CrackPath::FixedN,
         None | Some("ray") => CrackPath::Proportional,

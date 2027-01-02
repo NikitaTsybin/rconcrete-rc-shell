@@ -3,7 +3,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use rconcrete_rc_shell::{
     layered::{
         self,
-        oriented::{GroupPlan, Layer, OrientedSection},
+        oriented::{GroupPlan, Layer, OrientedSection, ServiceCheck},
         Solution, Stage,
     },
     Background, Demand, DesignMethod, Forces, RowLayout, Settings, Shell,
@@ -95,6 +95,9 @@ enum Request {
         demands: Vec<Pair>,
         second_rows: Vec<Extra>,
         areas: Option<Vec<f64>>,
+        #[serde(default)]
+        service: bool,
+        vertical_deg: Option<f64>,
     },
     Strength {
         shell: Model,
@@ -136,6 +139,19 @@ fn verification(v: &rconcrete_rc_shell::Verification) -> Value {
            "strength_failure":v.strength_failure.map(|f|json!({"id":f.combination,"angle_rad":f.angle_rad})),
            "shear_failure":v.concrete_shear_failure().map(|f|json!({"id":f.id,"sustained":f.sustained,"nxy":f.nxy,"mxy":f.mxy,"n_limit":f.n_limit,"m_limit":f.m_limit}))})
 }
+fn service_report(c: &ServiceCheck) -> Value {
+    if let Some(error) = &c.error {
+        return json!({"passed":false,"error":error});
+    }
+    json!({
+        "passed":c.passed(), "error":null, "long_mm":c.long_mm, "short_mm":c.short_mm,
+        "utilization":c.utilization, "overstress":c.overstress, "unsupported":c.unsupported,
+        "used_400":c.used_400, "faces":c.faces,
+        "combination_ids": ([0,1].map(|i|c.faces[i].map(|_|c.pairs[i]))),
+        "angles_deg": ([0,1].map(|i|c.faces[i].map(|_|c.angles[i])))
+    })
+}
+
 fn evaluate(req: Request) -> Result<Value, String> {
     match req {
         Request::Groups {
@@ -144,8 +160,11 @@ fn evaluate(req: Request) -> Result<Value, String> {
             demands,
             second_rows,
             areas,
+            service,
+            vertical_deg,
         } => {
-            let mut plan = GroupPlan::new(&shell.build(), &layers)?;
+            let mut plan =
+                GroupPlan::new_with_vertical(&shell.build(), &layers, vertical_deg.unwrap_or(90.))?;
             for e in second_rows {
                 plan = plan.with_second_row(
                     e.source_id,
@@ -155,14 +174,37 @@ fn evaluate(req: Request) -> Result<Value, String> {
                     e.diameter_mm,
                 )?;
             }
-            let d = loads(demands, false)?;
+            let d = loads(demands, service)?;
             let ids: Vec<_> = plan.groups().iter().map(|g| g.id).collect();
             if let Some(x) = areas {
                 let physical = plan.layout(&x)?;
                 let error = plan.check_strength(&d, &x).err();
+                if service {
+                    let report = plan.check_service_all(&d, &x);
+                    let cracks = match report {
+                        Ok(c) => service_report(&c),
+                        Err(e) => json!({"passed":false, "error":e}),
+                    };
+                    let passed = error.is_none() && cracks["passed"] == true;
+                    return Ok(json!({"passed":passed, "strength_passed":error.is_none(),
+                        "strength_error":error,"service":cracks,"group_ids":ids,
+                        "areas":x,"layers":physical,"total_cm2":physical.iter().map(|r|r.area_cm2).sum::<f64>()}));
+                }
                 Ok(
                     json!({"passed":error.is_none(),"error":error,"group_ids":ids,"areas":x,"layers":physical}),
                 )
+            } else if service {
+                let (u, s) = plan.design_service(&d)?;
+                let layers = plan.layout(&s.areas)?;
+                let x: Vec<_> = u.areas.values().copied().collect();
+                if !s.verified.passed() {
+                    return Err("Итоговая проверка ПС2 не пройдена".into());
+                }
+                Ok(json!({"passed":true,"group_ids":ids,"strength_areas":x,
+                    "strength_total_cm2":u.total_cm2, "areas":s.areas,
+                    "layers":layers,"total_cm2":layers.iter().map(|r|r.area_cm2).sum::<f64>(),
+                    "initial_service":service_report(&s.initial),"service":service_report(&s.verified),
+                    "trials":u.trials,"service_attempts":s.attempts,"reserve":s.reserve}))
             } else {
                 let r = plan.design_strength(&d)?;
                 let x: Vec<_> = r.areas.values().copied().collect();

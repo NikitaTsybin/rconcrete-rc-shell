@@ -11,6 +11,11 @@ CASE = json.loads((HERE / "section_3100002.json").read_text())
 MODES = (("full", "d"), ("long", "dl"))
 
 
+def legacy(case, nf=24):
+    """Воспроизводим отчёт 0.6.6 с полным вытеснением бетона в обеих моделях."""
+    return lay.Lay(case, nf=nf, full=True)
+
+
 def face(q, side):
     x, y, shear = q[:3] + side * q[3:]
     angle = .5 * np.arctan2(-shear, y - x)
@@ -29,7 +34,7 @@ def rust(points):
         for (_, k), f in zip(MODES, factors):
             case[k] = {key: (np.array(value) * f).tolist() for key, value in CASE[k].items()}
         inputs.append(case)
-    results = one.run(inputs, "lay")
+    results = one.run(inputs, "lay-full")
     assert [r["id"] for r in results] == list(range(len(points)))
     return [[r[k] for k, _ in MODES] for r in results]
 
@@ -76,7 +81,7 @@ def multi_start(kind, key, initial, n=64):
     # Специально ослабленные ограничения: по любой грани достаточно
     # ε_min >= -3,5‰. Отдельное ограничение полностью сжатого сечения
     # проверяем независимо после поиска. Площадка текучести сохраняется.
-    section = lay.Lay(CASE, nf=72)
+    section = legacy(CASE, nf=72)
     m = section.C.M[kind]
     goal = section.goal(CASE[key]) / 1e6
     rng = np.random.default_rng(CASE["id"])
@@ -134,8 +139,8 @@ def sensitivity():
     from copy import deepcopy
     changed = deepcopy(CASE)
     changed["rows"][3][0][1] *= 1.02
-    result = one.run([changed], "lay")[0]
-    section = lay.Lay(changed, nf=1200)
+    result = one.run([changed], "lay-full")[0]
+    section = legacy(changed, nf=1200)
     checks = {}
     for kind, key in MODES:
         state = result[kind]
@@ -152,17 +157,17 @@ def main():
     lo, hi, left = brackets()
     levels = (.80, .85, .90, .95, .97, .98, .985, .99, .992, .995, .997, 1.)
     states = rust([(f, f) for f in levels])
-    yields = [yield_factors(lay.Lay(CASE), idx) for idx in (1, 3)]
+    yields = [yield_factors(legacy(CASE), idx) for idx in (1, 3)]
     plus_y = sensitivity()
     results = {}
     for j, (kind, key) in enumerate(MODES):
-        s = lay.Lay(CASE, nf=1200)
+        s = legacy(CASE, nf=1200)
         m = s.C.M[kind]
         goal = s.goal(CASE[key])
         x = np.r_[left[j]["q"], lo[j]]
         mesh = {}
         for nf in (48, 144, 480, 1200):
-            x = point(lay.Lay(CASE, nf), kind, key, x, 3.5)
+            x = point(legacy(CASE, nf), kind, key, x, 3.5)
             mesh[nf] = x[-1]
         q, factor = x[:6], x[6]
         assert abs(factor - lo[j]) < 1e-6

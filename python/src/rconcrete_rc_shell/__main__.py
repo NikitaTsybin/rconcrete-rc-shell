@@ -33,6 +33,7 @@ def rotation(i):
 def main():
     methods = {
         "design-groups": rc.design_groups, "check-groups": rc.check_groups,
+        "design-service": rc.design_service, "check-service": rc.check_service,
         "strength": rc.strength, "resultants": rc.resultants,
         "design-rows": rc.design_rows, "check-rows": rc.check_rows,
     }
