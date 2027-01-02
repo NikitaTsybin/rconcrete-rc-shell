@@ -8,7 +8,9 @@ Rust-библиотека подбора и проверки продольно�
 
 [Python](python/README.md) принимает исходные данные плиты или стены через словари и файлы JSON. Для расчёта с собственными усилиями можно начать с [двух учебных сечений](python/src/rconcrete_rc_shell/service_demo.py).
 
-Исходный код и манифесты описывают **0.6.8**. На дату сверки готовые wheel опубликованы для [0.6.7](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.7). Для совпадения с этой редакцией ядра [соберите wheel из исходников](python/README.md#сборка-из-корня-репозитория). При переходе с 0.6.6 и более ранних версий пересчитайте слоистую модель с учётом изменения вытеснения бетона.
+[Скачать 0.6.8 для Python](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.8) · [Установка и примеры](python/README.md) · [Изменения в пакете](python/RELEASE.md)
+
+В релиз входят wheel для Windows x64, Linux x86-64 и macOS Apple Silicon, два учебных скрипта, инструкция и контрольные суммы SHA-256. При переходе с 0.6.6 и более ранних версий пересчитайте слоистую модель с учётом изменения вытеснения бетона.
 
 ## Как выбрать расчёт
 
@@ -53,7 +55,7 @@ Rust-библиотека подбора и проверки продольно�
 
 ```toml
 [dependencies]
-rconcrete-rc-shell = { git = "https://github.com/NikitaTsybin/rconcrete-rc-shell.git", rev = "abaaf1ff13a711b13b5659ec604f2aa9ecc0d841" }
+rconcrete-rc-shell = { git = "https://github.com/NikitaTsybin/rconcrete-rc-shell.git", tag = "v0.6.8" }
 ```
 
 Для локальной разработки можно использовать соседнюю папку

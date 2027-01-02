@@ -4,19 +4,19 @@
 
 ## Установка
 
-Версия в исходниках — **0.6.8**. На момент проверки последний [релиз с wheel и SHA256SUMS](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.7) — **0.6.7**. Установка этого релиза даст ядро 0.6.7. Для проверки алгоритмов этой редакции [соберите 0.6.8](#сборка-из-корня-репозитория). Файлы сборки CI и опубликованные пакеты релиза распространяются отдельно.
+В [релизе 0.6.8](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.8) выберите один wheel для своей платформы. Для сверки загрузки скачайте [SHA256SUMS](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/download/v0.6.8/SHA256SUMS). В релизе также есть учебные скрипты `demo.py` и `service_demo.py`, они включены и в сам пакет. При необходимости [соберите wheel из исходников](#сборка-из-корня-репозитория).
 
-| Опубликованный пакет 0.6.7 | Платформа |
+| Опубликованный пакет 0.6.8 | Платформа |
 |---|---|
-| `rconcrete_rc_shell-0.6.7-cp310-abi3-win_amd64.whl` | Windows x64 |
-| `rconcrete_rc_shell-0.6.7-cp310-abi3-manylinux_2_35_x86_64.whl` | Linux x86-64 с glibc от 2.35 |
-| `rconcrete_rc_shell-0.6.7-cp310-abi3-macosx_11_0_arm64.whl` | macOS от 11, Apple Silicon |
+| `rconcrete_rc_shell-0.6.8-cp310-abi3-win_amd64.whl` | Windows x64 |
+| `rconcrete_rc_shell-0.6.8-cp310-abi3-manylinux_2_35_x86_64.whl` | Linux x86-64 с glibc от 2.35 |
+| `rconcrete_rc_shell-0.6.8-cp310-abi3-macosx_11_0_arm64.whl` | macOS от 11, Apple Silicon |
 
-Метка `cp310-abi3` означает стабильный ABI CPython начиная с 3.10. Для готового файла выполните `python -m pip install --no-index --no-deps путь_к_файлу.whl` в выбранном окружении. [Изменения состава пакета](RELEASE.md) относятся к 0.6.8.
+Метка `cp310-abi3` означает стабильный ABI CPython начиная с 3.10. Для готового файла выполните `python -m pip install --no-index --no-deps путь_к_файлу.whl` в выбранном окружении. [Изменения состава пакета](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.8/python/RELEASE.md) относятся к 0.6.8.
 
-### Установка локально собранного wheel 0.6.8
+### Установка wheel 0.6.8
 
-Для Windows из каталога с собранным файлом выполните в PowerShell
+Для Windows из каталога с файлом wheel выполните в PowerShell
 
 ```powershell
 py -m venv .venv
@@ -228,7 +228,7 @@ print(rc.check_rows(shell, loads, out["rows"], method="strip"))
 
 ## Сборка из корня репозитория
 
-Нужны Rust с Cargo, системный компоновщик и активированное окружение CPython. Для воспроизведения используйте [исходники 0.6.8](https://github.com/NikitaTsybin/rconcrete-rc-shell/tree/abaaf1ff13a711b13b5659ec604f2aa9ecc0d841). Собирайте для целевой платформы.
+Нужны Rust с Cargo, системный компоновщик и активированное окружение CPython. Для воспроизведения используйте [исходники 0.6.8](https://github.com/NikitaTsybin/rconcrete-rc-shell/tree/v0.6.8). Собирайте для целевой платформы.
 
 ```sh
 python -m pip install "maturin>=1.12,<2"

@@ -1,6 +1,12 @@
-# Изменения в 0.6.8
+## Изменения в 0.6.8
 
 Слоистый подбор использует предварительную оценку работы при построении начальной раскладки Scalar. Проверенный фон ПС1 передаётся в ПС2 внутри одного вызова. В резервном поиске равновесия полосы применяется защищённый шаг Ньютона. Критерии приёмки сохранены.
+
+В Rust функция `run_with_workers` использует один пул потоков на обе стадии пакетного расчёта. На контрольной серии из 1000 сечений медиана времени группового подбора ПС1 и ПС2 на шести потоках сократилась с 12,428 до 9,141 с при тех же площадях и раскрытиях. Пул и групповой подбор измерялись отдельно. [Условия сравнения и результаты](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.8/PERFORMANCE.md).
+
+## Python
+
+В разделе Assets выберите wheel для Windows x64, Linux x86-64 (glibc от 2.35) или macOS 11+ на Apple Silicon. Требуется CPython 3.10 или новее с GIL. Для установки передайте путь к файлу команде `python -m pip install`. В `SHA256SUMS` приведены контрольные суммы wheel, примеров и инструкции.
 
 Проверки на архивных данных перенесены в тесты репозитория. При обновлении с 0.6.7 учитывайте, что тестовые функции `rotation_cases`, `rotation_input` и команды `rotate`, `input` больше не поставляются в wheel. Расчётные функции сохранены.
 
@@ -14,4 +20,4 @@ python -m rconcrete_rc_shell design-service input/plate.json --output plate_resu
 python -m rconcrete_rc_shell check-service input/wall_check.json
 ```
 
-[Инструкция для Python](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/main/python/README.md)
+[Инструкция для Python](https://github.com/NikitaTsybin/rconcrete-rc-shell/blob/v0.6.8/python/README.md)
