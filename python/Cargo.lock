@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "rconcrete-rc-shell"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "serde",
  "web-time",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "rconcrete-rc-shell-python"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "pyo3",
  "rconcrete-rc-shell",

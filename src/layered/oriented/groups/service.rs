@@ -289,12 +289,26 @@ impl GroupPlan {
     pub fn design_service(&self, d: &[Demand]) -> Result<(GroupDesign, GroupService), String> {
         let strong = self.design_strength(d)?;
         let x = strong.areas.values().copied().collect::<Vec<_>>();
-        Ok((strong, self.add_service_faces(d, &x)?))
+        Ok((strong, self.faces_inner(d, &x, true)?))
     }
     /// Полный путь эксперимента. Результат исходного добора сохраняется,
     /// если резервное уточнение не дало более дешёвого проверенного варианта.
     pub fn add_service_refined(&self, d: &[Demand], x: &[f64]) -> Result<GroupService, String> {
-        let first = self.add_service(d, x);
+        self.refined_inner(d, x, false)
+    }
+
+    // Only design_service may pass the just-verified result of design_strength.
+    pub(super) fn refined_inner(
+        &self,
+        d: &[Demand],
+        x: &[f64],
+        confirmed: bool,
+    ) -> Result<GroupService, String> {
+        let first = if confirmed {
+            Cases::new(self, d).and_then(|cases| self.add_verified(&cases, x))
+        } else {
+            self.add_service(d, x)
+        };
         let sum = |a: &[f64]| {
             self.groups
                 .iter()

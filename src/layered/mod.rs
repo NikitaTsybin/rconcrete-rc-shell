@@ -287,7 +287,7 @@ pub enum Displacement {
 }
 thread_local! { static MODE: std::cell::Cell<Displacement>=const {std::cell::Cell::new(Displacement::Scalar)}; }
 /// Устанавливает режим только в текущем потоке до следующей смены.
-/// Пакетный расчёт в новых потоках использует Scalar.
+/// Новые потоки по умолчанию используют Scalar. Пул run_with_workers наследует режим вызывающего потока.
 pub fn displacement(mode: Displacement) {
     MODE.set(mode);
 }
@@ -354,3 +354,8 @@ fn project_matrix(k: &mut [[f64; 3]; 3], p: [f64; 3], q: State, t: f64, m: Mater
 }
 use crate::layered::profile as pr;
 pub mod profile;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_displacement() -> Displacement {
+    MODE.get()
+}

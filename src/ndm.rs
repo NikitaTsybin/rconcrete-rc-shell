@@ -382,6 +382,27 @@ impl Section {
         };
         let axial = |k: f64| -> Option<(f64, f64)> {
             let (mut left, mut right, mut fl) = axial_interval(k)?;
+            let mut e = (left + right) * 0.5;
+            for _ in 0..12 {
+                let [f, m] = self.row_nm(e, k, rows, tension);
+                let fm = f - target[0];
+                let slope = self.tangent(e, k, rows, tension)[0];
+                if fm.abs() < 1e-8 && slope > 0. {
+                    return Some((e, m - target[1]));
+                }
+                if fl * fm <= 0. {
+                    right = e
+                } else {
+                    left = e;
+                    fl = fm
+                }
+                let next = e - fm / slope;
+                e = if slope > 0. && next > left && next < right {
+                    next
+                } else {
+                    (left + right) * 0.5
+                };
+            }
             for _ in 0..60 {
                 let middle = (left + right) * 0.5;
                 let fm = self.row_nm(middle, k, rows, tension)[0] - target[0];

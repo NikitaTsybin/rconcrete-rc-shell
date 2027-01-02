@@ -91,16 +91,3 @@ if __name__ == "__main__":
     orthogonal_plate()
     solve("Поворот на 45° и 135°", diagonal_plate())
     solve("Группы 0°, 90°, 30°", skew_plate())
-    # Расчётные усилия и поворот по данным из wheel. Исходная схема не нужна.
-    a = rc.rotation_input(9917, 0)
-    b = rc.rotation_input(9917, 45)
-    x = solve("КЭ 9917, ориентация 0°", a)
-    y = solve("КЭ 9917, ориентация 45°", b)
-    for data, areas in [(a, y["areas"]), (b, x["areas"])]:
-        check = rc.check_groups(**data, areas=areas)
-        if not check["passed"]:
-            raise RuntimeError(check["error"])
-    difference = max(abs(u-v) for u, v in zip(x["areas"], y["areas"]))
-    print(f"Взаимные проверки пройдены. Максимальная разница {difference:.9g} см²/м")
-    if difference > 0.001:
-        raise RuntimeError("Разница между ориентациями выше допуска")

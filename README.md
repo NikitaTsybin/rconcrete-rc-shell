@@ -2,12 +2,18 @@
 
 Rust-библиотека подбора и проверки продольной арматуры железобетонных плит и стен. Принимает усилия в локальных осях оболочки. Расчётная сетка, загрузка проектов, формирование сочетаний и интерфейс остаются в вызывающей программе.
 
+## Кандидат 0.6.8
+
+Ускорены резервный поиск полосовой НДМ и начальный подбор слоистой модели Scalar. Внутри одного вызова ПС2 использует подтверждённый результат ПС1. В Rust для пакетного расчёта доступна функция `run_with_workers`. [Результаты измерений и проверки](PERFORMANCE.md).
+
+[Python](python/README.md) принимает исходные данные плиты или стены через словари и файлы JSON. Для расчёта с собственными усилиями можно начать с [двух учебных сечений](python/src/rconcrete_rc_shell/service_demo.py).
+
 ## Версия 0.6.7
 
 В слоистой модели можно подобрать армирование по прочности и трещиностойкости для произвольно направленных рядов. В Rust используйте `GroupPlan::design_service`. В Python вызывайте `design_service` и `check_service`. Для расчёта только по ПС1 сохранены прежние функции.
 
 - [Установка и примеры Python](python/README.md) · [Скачать wheel](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.7) · [Плита и стена в одном файле](python/src/rconcrete_rc_shell/service_demo.py)
-- [Устройство расчёта и ограничения ПС2](ANGLE_LAYERS.md#service) · [Проверка 100 КЭ](examples/rotation_100/README.md)
+- [Устройство расчёта и ограничения ПС2](ANGLE_LAYERS.md#service)
 
 После установки wheel выполните
 
@@ -24,23 +30,7 @@ python -m rconcrete_rc_shell check-service input/plate_check.json
 
 Исправлен ложный отказ [N-09](AUDIT_LOG.md#n-09) при одновременном повороте сетки и усилий. В `GroupPlan::check_strength` и `GroupPlan::design_strength` совместный предел бетона по Nxy и Mxy проверяется в осях ортогональной арматуры. Если общих ортогональных осей нет, вопрос решается по полному слоистому равновесию с учётом вклада стержней. [Пояснение и контрпримеры](ANGLE_LAYERS.md#n-09) · [Тесты](tests/n09.rs).
 
-Добавлен [модуль для Python](python/README.md) с вызовами того же Rust-ядра. [Готовый скрипт](python/src/rconcrete_rc_shell/demo.py) подбирает и проверяет сетку 45°/135°, дополнительные ряды под 30° и КЭ 9917. В wheel включена контрольная выборка. Для запуска не нужна схема МКЭ.
-
-[Скачать wheel для Windows, Linux или macOS](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.7). После установки выполните
-
-```sh
-python -m rconcrete_rc_shell.demo
-python -m rconcrete_rc_shell rotate 12589
-```
-
-## Проверка на 100 КЭ при повороте арматуры
-
-[100 примеров подбора по прочности](examples/rotation_100/README.md) включают 1 297 пар РСУ. Для каждого КЭ программа повторяет подбор при 0° и 45°, проверяет раскладки в обеих ориентациях и сопоставляет их с [сохранёнными результатами](tests/data/rotated_uls.json).
-
-```sh
-cargo run --release --locked --example rotation_100
-cargo run --release --locked --example rotation_100 -- 9917
-```
+[Пример на Python](python/src/rconcrete_rc_shell/demo.py) показывает сравнение двух методов и подбор для наклонных рядов под 45°, 135° и 30°.
 
 ## Версия 0.6.5
 

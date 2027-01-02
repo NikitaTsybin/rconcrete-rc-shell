@@ -3,6 +3,7 @@ mod joint;
 mod service;
 mod sls_faces;
 mod sls_joint;
+mod support;
 use super::Seed;
 use std::rc::Rc;
 
@@ -676,7 +677,12 @@ impl GroupPlan {
                         .newton(goal, elastic, [-0.005, -0.005, 0., 0., 0., 0.])
                         .or_else(|| core.newton(goal, elastic, core.steel_seed(goal)));
                     let Some(v) = trial else { continue };
-                    if v.passed() && core.newton(goal, m, v.q).is_some_and(|s| s.passed()) {
+                    // Do not skip the elastic forecast. Only the repeated solve
+                    // with real steel may be ruled out by the work inequality.
+                    if v.passed()
+                        && !(stable && self.excludes_equilibrium(&sec, load, k % 2 == 1))
+                        && core.newton(goal, m, v.q).is_some_and(|s| s.passed())
+                    {
                         continue;
                     }
                     for (i, r) in rows.iter().enumerate() {

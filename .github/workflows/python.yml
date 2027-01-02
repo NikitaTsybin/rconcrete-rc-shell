@@ -2,7 +2,7 @@ name: Python wheels
 on:
   push:
     branches: [main]
-    tags: ['v0.6.7']
+    tags: ['v0.6.8']
     paths:
       - 'python/**'
       - 'src/**'
@@ -48,10 +48,10 @@ jobs:
           python -I -X utf8 python/src/rconcrete_rc_shell/demo.py
           python -I -X utf8 -m rconcrete_rc_shell.service_demo --export sample
           python -I -X utf8 -m rconcrete_rc_shell check-service sample/plate_check.json
-          python -I -X utf8 -m rconcrete_rc_shell rotate 12589
+          python -I -X utf8 -m rconcrete_rc_shell design-groups sample/plate.json --output design.json
       - name: Проверка всех 100 КЭ через установленный модуль
         if: runner.os == 'Linux'
-        run: python -I -X utf8 -m rconcrete_rc_shell rotate all --output rotation.json
+        run: python -I -X utf8 python/tests/rotation.py > rotation.json
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -68,7 +68,7 @@ jobs:
 
   publish:
     needs: wheels
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.6.7'
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.6.8'
     runs-on: ubuntu-latest
     permissions:
       contents: write

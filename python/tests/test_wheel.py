@@ -13,6 +13,12 @@ LAYERS = [dict(id=i, group=1 if i<=2 else 2, cover_mm=35.,
 
 
 class WheelTest(unittest.TestCase):
+    def test_no_embedded_regression_data(self):
+        self.assertFalse(hasattr(rc._native, "ROTATION_CASES"))
+        from pathlib import Path
+        package = Path(rc.__file__).parent
+        self.assertFalse(list(package.rglob("rotated_uls.json")))
+
     def test_n09(self):
         f = dict(n=[2200.,2200.,1800.], m=[0.,0.,0.])
         demands = [dict(id=1,design=f,design_long=ZERO)]
@@ -31,18 +37,18 @@ class WheelTest(unittest.TestCase):
         self.assertTrue(report["error"])
 
     def test_rotation(self):
-        data = rc.rotation_cases()
-        self.assertEqual(len(data),100)
-        self.assertEqual(sum(len(c["loads"]) for c in data),1297)
-        case = next(c for c in data if c["id"]==9917)
-        for angle in [0,45]:
-            kwargs=rc.rotation_input(9917,angle)
-            answer=rc.design_groups(**kwargs)
-            self.assertEqual(answer["group_ids"],[1,2,3,4])
-            self.assertEqual(len(answer["layers"]),case["rows"])
-            self.assertTrue(rc.check_groups(**kwargs,areas=case[f"areas_{45-angle}"])["passed"])
-            for x,y in zip(answer["areas"],case[f"areas_{angle}"]):
-                self.assertAlmostEqual(x,y,delta=.001)
+        # Одна и та же мембранная нагрузка в исходной и повёрнутой системах.
+        layouts = []
+        for angle, n in [(0, [4000., 400., 0.]), (45, [2200., 2200., 1800.])]:
+            layers = [dict(v, angle_deg=v["angle_deg"]-45+angle, area_cm2=3.) for v in LAYERS]
+            data = dict(shell=SHELL, layers=layers,
+                        demands=[dict(id=1, design=dict(n=n, m=ZERO["m"]), design_long=ZERO)])
+            layouts.append((data, rc.design_groups(**data)["areas"]))
+        for i, (data, areas) in enumerate(layouts):
+            other = layouts[1-i][1]
+            self.assertTrue(rc.check_groups(**data, areas=other)["passed"])
+            for x, y in zip(areas, other):
+                self.assertAlmostEqual(x, y, delta=.001)
 
     def test_orthogonal(self):
         load=dict(n=[0.,0.,0.],m=[15.,10.,0.])

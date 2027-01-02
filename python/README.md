@@ -1,16 +1,16 @@
 # rconcrete-rc-shell для Python
 
-Модуль вызывает Rust-ядро из этого репозитория через PyO3. Готовый wheel содержит расчётное ядро, 100 примеров подбора и два демонстрационных скрипта. Для установки достаточно обычного 64-разрядного CPython с GIL версии 3.10 или новее. Rust, NumPy и исходная схема МКЭ для запуска не нужны.
+Модуль вызывает Rust-ядро из этого репозитория через PyO3. Готовый wheel содержит расчётное ядро и два демонстрационных скрипта с учебными данными. Для установки достаточно обычного 64-разрядного CPython с GIL версии 3.10 или новее. Rust, NumPy и исходная схема МКЭ для запуска не нужны.
 
 ## Установка
 
-Скачайте подходящий файл `.whl` из [релиза 0.6.7](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases/tag/v0.6.7). Для Windows x64 выберите файл, имя которого заканчивается на `win_amd64.whl`, для Linux x64 — `manylinux…x86_64.whl`, для macOS с Apple Silicon — `macosx…arm64.whl`. Метка `cp310-abi3` означает использование стабильного ABI начиная с CPython 3.10. В релизе есть контрольные суммы SHA-256.
+Используйте файл `.whl` для своей платформы. Для опубликованных версий файлы доступны в [разделе релизов](https://github.com/NikitaTsybin/rconcrete-rc-shell/releases). Ниже показана установка локальной сборки 0.6.8. Для Windows x64 выберите файл, имя которого заканчивается на `win_amd64.whl`, для Linux x64 — `manylinux…x86_64.whl`, для macOS с Apple Silicon — `macosx…arm64.whl`. Метка `cp310-abi3` означает использование стабильного ABI начиная с CPython 3.10. В релизе есть контрольные суммы SHA-256.
 
 Для Windows из каталога загрузки выполните в PowerShell
 
 ```powershell
 py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --no-index --no-deps .\rconcrete_rc_shell-0.6.7-cp310-abi3-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install --no-index --no-deps .\rconcrete_rc_shell-0.6.8-cp310-abi3-win_amd64.whl
 .\.venv\Scripts\python.exe -m rconcrete_rc_shell --version
 .\.venv\Scripts\python.exe -m rconcrete_rc_shell.demo
 ```
@@ -20,13 +20,13 @@ py -m venv .venv
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./rconcrete_rc_shell-0.6.7-*.whl
+python -m pip install --no-index --no-deps ./rconcrete_rc_shell-0.6.8-*.whl
 python -m rconcrete_rc_shell.demo
 ```
 
 Далее `python` означает интерпретатор из этого окружения. В Windows без активации подставьте `.\.venv\Scripts\python.exe`. Установка из PyPI не требуется.
 
-## Полный расчёт по группам в 0.6.7
+## Полный расчёт по группам в 0.6.8
 
 Вызовы `design_groups` и `check_groups` выполняют ПС1. Если нужны и прочность, и трещиностойкость, выберите `design_service` и `check_service`. Они используют слоистую модель с произвольными углами рядов. Проверка ПС2 по нормали к трещине является исследовательской моделью. Её допущения и ограничения описаны в [описании расчёта](../ANGLE_LAYERS.md).
 
@@ -41,7 +41,7 @@ python -m rconcrete_rc_shell design-service input/plate.json --output plate_resu
 python -m rconcrete_rc_shell check-service input/wall_check.json --output wall_check_result.json
 ```
 
-Первая команда должна показать версию 0.6.7 и путь к установленному пакету. Вторая создаёт для плиты и стены по три файла. Например, `plate.json` содержит данные для подбора, `plate_check.json` дополнительно содержит проверяемые площади, `plate_result.json` в папке `input` содержит ответ. Для нового проекта измените копию исходного JSON. Повторный запуск с тем же каталогом перезапишет примеры.
+Первая команда должна показать версию 0.6.8 и путь к установленному пакету. Вторая создаёт для плиты и стены по три файла. Например, `plate.json` содержит данные для подбора, `plate_check.json` дополнительно содержит проверяемые площади, `plate_result.json` в папке `input` содержит ответ. Для нового проекта измените копию исходного JSON. Повторный запуск с тем же каталогом перезапишет примеры.
 
 Для PyCharm или VS Code выберите интерпретатор созданного окружения. В Jupyter посмотрите `sys.executable`, установите wheel через `%pip install путь_к_файлу.whl` и перезапустите ядро. После обновления пакета в открытом сеансе также нужен перезапуск, чтобы выгрузить старое нативное расширение.
 
@@ -125,30 +125,30 @@ print(report["passed"], report["strength_error"], report["service"])
 
 ## Готовый скрипт и запуск без написания кода
 
-[Скачайте demo.py](src/rconcrete_rc_shell/demo.py) и запустите `python demo.py`. Тот же файл доступен в установленном пакете как `python -m rconcrete_rc_shell.demo`. Скрипт сначала сравнивает полосовой и слоистый подбор для обычной плиты с проверкой прочности и раскрытия трещин. Затем он решает три задачи с наклонными рядами и проверяет подобранные площади.
+[Скачайте demo.py](src/rconcrete_rc_shell/demo.py) и запустите `python demo.py`. Тот же файл доступен в установленном пакете как `python -m rconcrete_rc_shell.demo`. Скрипт сначала сравнивает полосовой и слоистый подбор для обычной плиты с проверкой прочности и раскрытия трещин. Затем он решает две задачи с наклонными рядами и проверяет подобранные площади.
 
 1. Наклонные ряды 45°/135°. Сначала проверяется заданная раскладка 50/5 см²/м на каждой грани из контрпримера N-09, затем запускается подбор от 3/3.
 2. Два ортогональных направления и дополнительное направление 30°. Шесть физических рядов объединены в три группы.
-3. КЭ 9917. Подбор для сеток 0°/90° и 45°/135°, перенос площадей в другую ориентацию и повторная проверка.
 
 Командная строка принимает JSON. После активации окружения вместо `python -m rconcrete_rc_shell` можно писать `rconcrete-shell`.
 
 ```sh
-python -m rconcrete_rc_shell rotate 12589
-python -m rconcrete_rc_shell rotate all --output report.json
-python -m rconcrete_rc_shell input 9917 --angle 45 --output plate.json
-python -m rconcrete_rc_shell design-groups plate.json --output design.json
+python -m rconcrete_rc_shell.service_demo --export input
+python -m rconcrete_rc_shell design-groups input/plate.json --output design.json
+python -m rconcrete_rc_shell design-service input/wall.json --output wall_result.json
+python -m rconcrete_rc_shell check-service input/wall_check.json --output check.json
 ```
 
-В `plate.json` можно менять углы, привязки и усилия. Для `check-groups` добавьте в исходный JSON поле `areas` со списком площадей из результата. Названия остальных команд совпадают с функциями Python с заменой подчёркивания на дефис. Код выхода 0 означает завершение без выявленного отказа, 1 означает отрицательный результат проверки, 2 означает ошибку ввода или расчёта. Поле `error` может описывать отсутствие подтверждённого равновесия. Это само по себе не доказывает исчерпание несущей способности.
+Перед расчётом своей плиты измените в копии `input/plate.json` толщину, материалы, углы, привязки и усилия. Файлы `*_check.json` содержат площади из исходного примера. После нового подбора перенесите в файл проверки и изменённые входные данные, и новые площади. Для `check-groups` добавьте в исходный JSON поле `areas` со списком площадей из результата. Названия остальных команд совпадают с функциями Python с заменой подчёркивания на дефис. Код выхода 0 означает завершение без выявленного отказа, 1 означает отрицательный результат проверки, 2 означает ошибку ввода или расчёта. Поле `error` может описывать отсутствие подтверждённого равновесия. Это само по себе не доказывает исчерпание несущей способности.
 
 ## Вызов из Python
 
 ```python
 import rconcrete_rc_shell as rc
 
-print(rc.__version__, rc.default_settings())
-data = rc.rotation_input(12589, angle=45)
+from rconcrete_rc_shell.service_demo import plate
+
+data = plate()  # замените параметры и сочетания своими
 result = rc.design_groups(**data)
 print(result["group_ids"], result["areas"])
 report = rc.check_groups(**data, areas=result["areas"])
@@ -187,7 +187,6 @@ print(state["passed"], state["residual"], response["n"], response["m"])
 | `resultants` | N, M, деформации рядов, матрица производных по шести компонентам и столбцы по площадям при заданном q |
 | `design_rows` | Ортогональная раскладка с проверками ПС1 и ПС2. Методы `classic`, `variable`, `angular`, `combined`, `layered` |
 | `check_rows` | Проверка ортогональной раскладки методами `strip` и `layered` |
-| `rotation_cases`, `rotation_input` | Сохранённые 100 примеров и входные данные одного КЭ для углов 0° или 45° |
 
 Проверка готовых групп и прямое решение одного состояния имеют разные задачи. Для проверки ограничений группы используйте `check_groups`. Вызов Rust из Python полезен для сверки с внешним решателем. Сам модуль не является независимым контрольным алгоритмом.
 

@@ -319,10 +319,6 @@ fn calculate(py: Python<'_>, request: String) -> PyResult<String> {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("DEFAULT_SETTINGS", json!(Settings::default()).to_string())?;
-    m.add(
-        "ROTATION_CASES",
-        include_str!("../../tests/data/rotated_uls.json"),
-    )?;
     m.add_function(wrap_pyfunction!(calculate, m)?)?;
     Ok(())
 }

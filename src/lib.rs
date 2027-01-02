@@ -1457,38 +1457,88 @@ mod tests {
         assert!(!result.cells[1].verified);
         assert!(result.errors[0].1.contains("при пределе 2 см²/м"));
     }
+    fn batch_fixture() -> Input {
+        Input {
+            method: Method::Ndm,
+            groups: (0..3)
+                .map(|i| Group {
+                    id: i as u64 + 1,
+                    displays: vec![i],
+                    h: 200.,
+                    settings: Settings::default(),
+                    wall: None,
+                })
+                .collect(),
+            cases: BTreeMap::from([(
+                1,
+                vec![
+                    Forces {
+                        n: [0.; 3],
+                        m: [20., 0., 0.]
+                    };
+                    3
+                ],
+            )]),
+            combinations: vec![test_combination(1., 1.)],
+            display_count: 3,
+            nonlinear_offset: None,
+            second_order: Some(false),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn workers_stop_during_design_and_restart_in_order() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        let mut job = DesignJob::new(batch_fixture(), progress.clone(), cancel.clone()).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.wait();
+                cancel.store(true, Ordering::Release);
+                gate.wait();
+            });
+            let err = job
+                .pooled_with(1, |i, stage| {
+                    if i == 1 && stage == 0 {
+                        gate.wait();
+                        gate.wait();
+                    }
+                })
+                .unwrap_err();
+            assert!(err.contains("отмен"));
+        });
+        assert_ne!(job.stage, 3);
+        assert_eq!(progress.done[2].load(Ordering::Relaxed), 0);
+        #[cfg(panic = "unwind")]
+        {
+            let mut job = DesignJob::new(batch_fixture(), Arc::default(), Arc::default()).unwrap();
+            let err = job
+                .pooled_with(2, |i, stage| assert_ne!((i, stage), (1, 2)))
+                .unwrap_err();
+            assert!(err.contains("Аварийное"), "{err}");
+            assert_ne!(job.stage, 3);
+        }
+        let base = run(batch_fixture(), Arc::default(), Arc::default()).unwrap();
+        for n in [1, 2, 8] {
+            let result =
+                run_with_workers(batch_fixture(), Arc::default(), Arc::default(), n).unwrap();
+            assert_eq!(
+                serde_json::to_value(result.cells).unwrap(),
+                serde_json::to_value(&base.cells).unwrap()
+            );
+        }
+    }
     #[test]
     fn resumable_design_matches_batch_and_observes_cancel_between_elements() {
-        fn input() -> Input {
-            Input {
-                method: Method::Ndm,
-                groups: (0..3)
-                    .map(|i| Group {
-                        id: i as u64 + 1,
-                        displays: vec![i],
-                        h: 200.,
-                        settings: Settings::default(),
-                        wall: None,
-                    })
-                    .collect(),
-                cases: BTreeMap::from([(
-                    1,
-                    vec![
-                        Forces {
-                            n: [0.; 3],
-                            m: [20., 0., 0.]
-                        };
-                        3
-                    ],
-                )]),
-                combinations: vec![test_combination(1., 1.)],
-                display_count: 3,
-                nonlinear_offset: None,
-                second_order: Some(false),
-            }
-        }
-        let batch = run(input(), Arc::default(), Arc::new(AtomicBool::new(false))).unwrap();
-        let wire = serde_json::to_string(&input()).unwrap();
+        let batch = run(
+            batch_fixture(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&batch_fixture()).unwrap();
         let transported: Input = serde_json::from_str(&wire).unwrap();
         let transport_result = run(
             transported,
@@ -1506,7 +1556,7 @@ mod tests {
 
         let progress = Arc::new(Progress::default());
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut job = DesignJob::new(input(), progress.clone(), cancel.clone()).unwrap();
+        let mut job = DesignJob::new(batch_fixture(), progress.clone(), cancel.clone()).unwrap();
         assert!(job.step().unwrap());
         assert!((1..=3).contains(&progress.done[0].load(Ordering::Relaxed)));
         assert_eq!(
@@ -1538,7 +1588,7 @@ mod tests {
         for stage in &progress.done {
             assert_eq!(stage.load(Ordering::Relaxed), 3);
         }
-        let mut job = DesignJob::new(input(), Arc::default(), cancel.clone()).unwrap();
+        let mut job = DesignJob::new(batch_fixture(), Arc::default(), cancel.clone()).unwrap();
         job.step().unwrap();
         cancel.store(true, Ordering::Relaxed);
         assert!(job.step().is_err());
@@ -1647,3 +1697,148 @@ mod tests {
 }
 
 mod strain;
+
+/// Пакетный подбор с одним пулом на обе стадии. Число работников задаёт вызывающий код.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_with_workers(
+    input: Input,
+    progress: Arc<Progress>,
+    cancel: Arc<AtomicBool>,
+    workers: usize,
+) -> Result<Output, String> {
+    if workers == 0 {
+        return Err("Не задано число рабочих потоков".into());
+    }
+    let mut job = DesignJob::new(input, progress, cancel)?;
+    job.pooled(workers)?;
+    Ok(job.finish())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DesignJob {
+    // All workers live across both phases. Only the coordinator writes cells.
+    fn pooled(&mut self, workers: usize) -> Result<(), String> {
+        self.pooled_with(workers, |_, _| {})
+    }
+
+    fn pooled_with(
+        &mut self,
+        workers: usize,
+        before: impl Fn(usize, usize) + Sync,
+    ) -> Result<(), String> {
+        use std::sync::{mpsc, Mutex};
+        let Self {
+            input,
+            combined,
+            cells,
+            progress,
+            cancel,
+            ..
+        } = self;
+        let input = &*input;
+        let combined = &*combined;
+        let cancel = &*cancel;
+        let count = input.groups.len();
+        let context = layered::current_displacement();
+        std::thread::scope(|scope| {
+            let (work, queue) = mpsc::channel::<(usize, usize, Cell)>();
+            let queue = Arc::new(Mutex::new(queue));
+            let (report, done) = mpsc::channel();
+            for _ in 0..workers.min(count) {
+                let queue = queue.clone();
+                let report = report.clone();
+                let before = &before;
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        layered::displacement(context);
+                        loop {
+                            let task = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                            let Ok((index, stage, previous)) = task else {
+                                break;
+                            };
+                            let job =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Err("Подбор отменён");
+                                    }
+                                    before(index, stage);
+                                    ndm::reset_stats();
+                                    let group = &input.groups[index];
+                                    let i = group.displays[0];
+                                    let diagnostic = combined.iter().find_map(|c| {
+                                        c.wall_errors
+                                            .get(&i)
+                                            .map(|e| format!("Сочетание {} · {e}", c.id))
+                                    });
+                                    let cell = if let Some(diagnostic) = diagnostic {
+                                        Cell {
+                                            diagnostic,
+                                            ..previous
+                                        }
+                                    } else if previous.diagnostic.is_empty() {
+                                        match input.section_with_validated_ids(index).and_then(
+                                            |(shell, d)| {
+                                                shell.stage_cell(&d, previous.clone(), stage)
+                                            },
+                                        ) {
+                                            Ok(cell) => cell,
+                                            Err(diagnostic) => Cell {
+                                                diagnostic,
+                                                service_verified: false,
+                                                ..previous
+                                            },
+                                        }
+                                    } else {
+                                        previous
+                                    };
+                                    Ok((index, cell, ndm::stats()))
+                                }))
+                                .unwrap_or(Err("Аварийное завершение потока подбора арматуры"));
+                            let stop = job.is_err();
+                            if report.send(job).is_err() || stop {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("Не удалось создать поток подбора. {e}"))?;
+            }
+            drop(report);
+            drop(queue);
+            let lost = "Потерян рабочий поток";
+            for stage in [0, 2] {
+                let started = web_time::Instant::now();
+                progress.stage.store(stage, Ordering::Relaxed);
+                for (i, g) in input.groups.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Подбор отменён".into());
+                    }
+                    work.send((i, stage, cells[g.displays[0]].clone()))
+                        .map_err(|_| lost)?;
+                }
+                for n in 1..=count {
+                    let (i, value, stats) = done.recv().map_err(|_| lost)??;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Подбор отменён".into());
+                    }
+                    for &d in &input.groups[i].displays {
+                        cells[d] = value.clone()
+                    }
+                    let mut total = progress.stage_stats[stage].lock().unwrap();
+                    total.equilibrium_calls += stats.equilibrium_calls;
+                    total.seed_attempts += stats.seed_attempts;
+                    total.fallback_calls += stats.fallback_calls;
+                    progress.done[stage].store(n, Ordering::Relaxed);
+                    progress.elapsed_ms[stage]
+                        .store(started.elapsed().as_millis() as usize, Ordering::Relaxed);
+                }
+                if stage == 0 {
+                    progress.done[1].store(count, Ordering::Relaxed);
+                    progress.elapsed_ms[1].store(0, Ordering::Relaxed);
+                }
+            }
+            progress.stage.store(3, Ordering::Relaxed);
+            self.stage = 3;
+            Ok(())
+        })
+    }
+}

@@ -6,7 +6,16 @@ impl GroupPlan {
     /// Retain the checked original if a different distribution of the
     /// supplement between faces does not pass or fails to reduce cost.
     pub fn add_service_faces(&self, d: &[Demand], lo: &[f64]) -> Result<GroupService, String> {
-        let mut best = self.add_service_refined(d, lo)?;
+        self.faces_inner(d, lo, false)
+    }
+
+    pub(super) fn faces_inner(
+        &self,
+        d: &[Demand],
+        lo: &[f64],
+        confirmed: bool,
+    ) -> Result<GroupService, String> {
+        let mut best = self.refined_inner(d, lo, confirmed)?;
         if self.price(&best.areas) <= 2.5 * self.price(lo) || lo.is_empty() {
             return Ok(best);
         }
